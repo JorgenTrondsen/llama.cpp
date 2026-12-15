@@ -3811,6 +3811,66 @@ int32_t llama_model_n_layer_nextn(const llama_model * model) {
     return model->hparams.n_layer_nextn;
 }
 
+bool llama_model::set_draft_vocab(const int32_t * ids, int32_t n_ids) {
+    const int64_t n_vocab = vocab.n_tokens();
+    if (hparams.n_layer_nextn == 0 || n_ids <= 0 || d2t != nullptr) {
+        return false;
+    }
+    const uint32_t il0 = hparams.n_layer();
+    ggml_tensor * w = layers[il0].nextn.shared_head_head ? layers[il0].nextn.shared_head_head : output;
+    // the copy is a plain matrix: nothing may be keyed by the original
+    if (w == nullptr || w->buffer == nullptr || w->ne[1] != n_vocab || !ggml_is_contiguous(w) ||
+        hdmd.rot.count(w) || w_scales.get(w) || w_scales.get_input(w)) {
+        return false;
+    }
+    std::vector<int32_t> keep(ids, ids + n_ids);
+    std::sort(keep.begin(), keep.end());
+    keep.erase(std::unique(keep.begin(), keep.end()), keep.end());
+    if (keep.front() < 0 || keep.back() >= n_vocab) {
+        return false;
+    }
+    const int64_t n = keep.size();
+
+    ggml_init_params ip = { 2 * ggml_tensor_overhead(), nullptr, true };
+    ggml_context_ptr ctx { ggml_init(ip) };
+    ggml_tensor * head = ggml_new_tensor_2d(ctx.get(), w->type, w->ne[0], n);
+    ggml_tensor * map  = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I32, n);
+    ggml_set_name(head, "draft_vocab.weight");
+    ggml_set_name(map,  "d2t");
+    ggml_backend_buffer_ptr buf { ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), ggml_backend_buffer_get_type(w->buffer)) };
+    if (!buf) {
+        return false;
+    }
+    ggml_backend_buffer_set_usage(buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+
+    // the kept rows, one run of consecutive ids at a time
+    const size_t rs = w->nb[1];
+    std::vector<uint8_t> rows(rs * n);
+    for (int64_t i = 0, j; i < n; i = j) {
+        for (j = i + 1; j < n && keep[j] == keep[j - 1] + 1; j++) {}
+        ggml_backend_tensor_get(w, rows.data() + i * rs, (size_t) keep[i] * rs, (size_t) (j - i) * rs);
+    }
+    ggml_backend_tensor_set(head, rows.data(), 0, rows.size());
+    ggml_backend_tensor_set(map, keep.data(), 0, n * sizeof(int32_t));
+
+    for (uint32_t il = il0; il < il0 + hparams.n_layer_nextn; il++) {
+        auto & nx = layers[il].nextn;
+        if ((nx.shared_head_head ? nx.shared_head_head : output) == w) {
+            nx.shared_head_head = head;
+        }
+    }
+    d2t = map;
+    std::vector<ggml_backend_buffer_ptr> bufs;
+    bufs.emplace_back(std::move(buf));
+    pimpl->ctxs_bufs.emplace_back(std::move(ctx), std::move(bufs));
+    LLAMA_LOG_INFO("%s: MTP drafts over %lld of %lld tokens\n", __func__, (long long) n, (long long) n_vocab);
+    return true;
+}
+
+bool llama_model_set_draft_vocab(llama_model * model, const int32_t * ids, int32_t n_ids) {
+    return model->set_draft_vocab(ids, n_ids);
+}
+
 int32_t llama_model_n_layer_swa(const llama_model * model) {
     int32_t n_layer_swa = 0;
     for (uint32_t il = 0; il < model->hparams.n_layer(); ++il) {

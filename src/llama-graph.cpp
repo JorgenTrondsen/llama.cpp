@@ -4715,6 +4715,16 @@ void llm_graph_context::build_logits() const {
         res->t_logits = nullptr;
     }
 
+    // llama_model_set_draft_vocab: scores of those tokens only, put in a row of the whole vocabulary (-inf elsewhere);
+    // the graphs of models whose GGUF has such a vocabulary do it themselves
+    if (res->t_logits != nullptr && model.d2t != nullptr && res->t_logits->ne[0] == model.d2t->ne[0]) {
+        const int64_t n = model.d2t->ne[0], n_rows = res->t_logits->ne[1], n_vocab = model.vocab.n_tokens();
+        ggml_tensor * all = ggml_fill(ctx0, ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, 1, n_vocab, n_rows), -INFINITY);
+        all = ggml_set_rows(ctx0, all, ggml_reshape_3d(ctx0, res->t_logits, 1, n, n_rows), model.d2t);
+        res->t_logits = ggml_reshape_2d(ctx0, all, n_vocab, n_rows);
+        cb(res->t_logits, "result_output_d2t", -1);
+    }
+
     // the models declare t_logits without expanding it, so the LM head is computed only when it is expanded here
     if (res->t_logits != nullptr) {
         ggml_build_forward_expand(gf, res->t_logits);

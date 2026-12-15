@@ -1101,6 +1101,9 @@ struct llama_model {
     // optional, runs after the scale pass
     virtual void post_arch_tensors(llama_model_loader &) {}
 
+    // see llama_model_set_draft_vocab
+    bool set_draft_vocab(const int32_t * ids, int32_t n_ids);
+
 protected:
     llama_model_params params;
 
