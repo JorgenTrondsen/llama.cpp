@@ -152,6 +152,11 @@ struct llama_memory_i {
     virtual void seq_add (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1, llama_pos shift) = 0;
     virtual void seq_div (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1, int d) = 0;
 
+    // tree passes (see llama_batch_ext_set_tree): get ready for them, false if this memory can't; and close the open one
+    // of seq_id, the rows in `rows` stay, the others go
+    virtual bool tree_init() { return false; }
+    virtual bool seq_tree_keep(llama_seq_id /*seq_id*/, uint64_t /*rows*/) { return false; }
+
     virtual llama_pos seq_pos_min(llama_seq_id seq_id) const = 0;
     virtual llama_pos seq_pos_max(llama_seq_id seq_id) const = 0;
 

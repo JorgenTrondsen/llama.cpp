@@ -140,6 +140,8 @@ public:
     bool seq_rm  (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1) override;
     void seq_cp  (llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) override;
     void seq_keep(llama_seq_id seq_id)                                                          override;
+    bool tree_init()                                                                            override { return true; }
+    bool seq_tree_keep(llama_seq_id seq_id, uint64_t rows)                                      override;
     void seq_add (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1, llama_pos shift) override;
     void seq_div (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1, int d) override;
 
@@ -345,6 +347,9 @@ private:
 
     // maps from a sequence id to a stream id
     std::vector<uint32_t> seq_to_stream;
+
+    // per sequence, the ancestors of each row of its open tree pass, the row's own bit included
+    std::vector<std::array<uint64_t, LLAMA_TREE_MAX>> tree_anc;
 
     // pending stream copies that will be applied during the next update
     stream_copy_info sc_info;

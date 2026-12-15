@@ -205,6 +205,11 @@ llama_context::llama_context(
             model.arch == LLM_ARCH_KIMI_K3 || model.arch == LLM_ARCH_KIMI_K31 || model.arch == LLM_ARCH_GLM5_NEXT ||
             model.arch == LLM_ARCH_BAILINGMOE3 || model.arch == LLM_ARCH_RAON1_MINI);
 
+    // a tree pass is taken back by replay only, snapshots would never be used
+    if (params.rs_tree && !cparams.rs_replay) {
+        cparams.n_rs_seq = 0;
+    }
+
     cparams.n_threads               = params.n_threads;
     cparams.n_threads_batch         = params.n_threads_batch;
     cparams.yarn_ext_factor         = params.yarn_ext_factor  >= 0.0f ? params.yarn_ext_factor  : hparams.yarn_ext_factor;
@@ -571,6 +576,10 @@ llama_context::llama_context(
         };
 
         memory.reset(model.create_memory(params_mem, cparams));
+
+        if (params.rs_tree && !(memory && memory->tree_init())) {
+            LLAMA_LOG_WARN("%s: this model's memory can't take tree passes\n", __func__);
+        }
     }
 
     // init backends
@@ -4630,6 +4639,7 @@ llama_context_params llama_context_default_params() {
         /*.op_offload                  =*/ true,
         /*.swa_full                    =*/ true,
         /*.kv_unified                  =*/ false,
+        /*.rs_tree                     =*/ false,
         /*.sampler                     =*/ nullptr,
         /*.n_sampler                   =*/ 0,
         /*.ctx_other                   =*/ nullptr,
@@ -5082,6 +5092,13 @@ bool llama_memory_seq_rm(
     }
 
     return mem->seq_rm(seq_id, p0, p1);
+}
+
+bool llama_memory_seq_tree_keep(
+        llama_memory_t mem,
+          llama_seq_id seq_id,
+              uint64_t rows) {
+    return mem && mem->seq_tree_keep(seq_id, rows);
 }
 
 void llama_memory_seq_cp(

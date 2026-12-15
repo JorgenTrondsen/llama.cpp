@@ -359,7 +359,20 @@ public:
     ggml_tensor * rep_cols_r = nullptr;
     ggml_tensor * rep_cols_p = nullptr;
 
+    // rs_tree [TAG_RECURRENT_TREE]: a ubatch first commits the slots a closed tree pass kept. An ordinary ubatch then
+    // runs as a chain and commits all (rep_n and rep_pend: the replay); a tree ubatch (tree_ubatch) runs
+    // ggml_gated_delta_net_tree with tr_idx and stores its inputs in the slots tr_slots. Every token reads its own conv
+    // window through tr_conv, and the conv history is rewritten through tr_hist: columns of [history | new tokens]
+    bool          tree_mode   = false;
+    bool          tree_ubatch = false;
+    ggml_tensor * rep_pend = nullptr; // I32 [2*n_pend, n_seqs]: the committed slots in order, then each + n_pend (betas)
+    ggml_tensor * tr_idx   = nullptr; // I32 [n_pend + 1, n_seq_tokens + 1, n_seqs]
+    ggml_tensor * tr_slots = nullptr; // I32 [n_seq_tokens, n_seqs]
+    ggml_tensor * tr_conv  = nullptr; // I32 [(n_conv + 1)*n_seq_tokens, n_seqs]
+    ggml_tensor * tr_hist  = nullptr; // I32 [n_conv + n_pend, n_seqs]
+
     void set_input_rep(const llama_memory_recurrent_context * mctx, const llama_ubatch * ubatch);
+    void set_input_tree(const llama_memory_recurrent_context * mctx, const llama_ubatch * ubatch);
 
     const llama_memory_recurrent_context * mctx;
 

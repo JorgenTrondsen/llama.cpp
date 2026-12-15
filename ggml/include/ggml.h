@@ -2498,6 +2498,26 @@ extern "C" {
             struct ggml_tensor  * n_rep,
             bool                  keep);
 
+    // tree (CPU and CUDA only): the tokens of a seq are rows of a tree, each continuing from its own ancestors rather
+    // than from the token before it. pend_k, pend_v, pend_gb as above; tree: I32 [n_pend + 1, n_tokens + 1, n_seqs]:
+    //   column 0       : the pending tokens to commit first, in order: their count, then their slots
+    //   column 1 + t   : the ancestors of token t, root first: their count, then for each its slot (< n_pend) or
+    //                    n_pend + the index of an earlier token of this ubatch
+    // a token's output is that of the committed state, run through its ancestors and then itself; the state output is
+    // the committed state
+    GGML_API struct ggml_tensor * ggml_gated_delta_net_tree(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * q,
+            struct ggml_tensor  * k,
+            struct ggml_tensor  * v,
+            struct ggml_tensor  * g,
+            struct ggml_tensor  * beta,
+            struct ggml_tensor  * state,
+            struct ggml_tensor  * pend_k,
+            struct ggml_tensor  * pend_v,
+            struct ggml_tensor  * pend_gb,
+            struct ggml_tensor  * tree);
+
     // the output packs the attention scores followed by K state snapshots, most-recent first (slot 0 = final state,
     // slot s = state s tokens back). when n_tokens < K only slots 0..n_tokens-1 are written. when n_tokens > K only
     // slot 0 is guaranteed; backends may leave slots 1..K-1 unwritten.

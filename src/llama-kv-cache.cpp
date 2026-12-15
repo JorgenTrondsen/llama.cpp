@@ -147,6 +147,8 @@ llama_kv_cache::llama_kv_cache(
     // by default, all sequence ids are mapped to the 0th stream
     seq_to_stream.resize(LLAMA_MAX_SEQ, 0);
 
+    tree_anc.resize(LLAMA_MAX_SEQ);
+
     if (n_stream > 1) {
         seq_to_stream.resize(n_stream, 0);
         for (uint32_t s = 0; s < n_stream; ++s) {
@@ -612,6 +614,38 @@ void llama_kv_cache::seq_keep(llama_seq_id seq_id) {
     if (new_head != cells.size() && new_head < head) {
         head = new_head;
     }
+}
+
+bool llama_kv_cache::seq_tree_keep(llama_seq_id seq_id, uint64_t rows) {
+    // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
+    if (other) {
+        return true;
+    }
+
+    GGML_ASSERT(seq_id >= 0 && (size_t) seq_id < seq_to_stream.size());
+
+    auto & cells = v_cells[seq_to_stream[seq_id]];
+    auto & head  = v_heads[seq_to_stream[seq_id]];
+
+    uint32_t new_head = cells.size();
+
+    for (uint32_t i = 0; i < cells.size(); ++i) {
+        const int8_t r = cells.trow_get(i);
+        if (r < 0 || cells.is_empty(i) || !cells.seq_has(i, seq_id)) {
+            continue;
+        }
+        if ((rows >> r) & 1) {
+            cells.trow_set(i, -1);
+        } else if (cells.seq_rm(i, seq_id) && new_head == cells.size()) {
+            new_head = i;
+        }
+    }
+
+    if (new_head != cells.size() && new_head < head) {
+        head = new_head;
+    }
+
+    return true;
 }
 
 void llama_kv_cache::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_pos shift) {
@@ -1214,6 +1248,14 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
             for (int32_t s = 0; s < ubatch.n_seq_id[i]; s++) {
                 cells.seq_add(idx, ubatch.seq_id[i][s]);
             }
+
+            if (ubatch.tree && ubatch.tree[2*i] >= 0) {
+                const int32_t row = ubatch.tree[2*i];
+                const int32_t par = ubatch.tree[2*i + 1];
+                auto & anc = tree_anc[ubatch.seq_id[i][0]];
+                anc[row] = (par >= 0 ? anc[par] : 0) | (1ull << row);
+                cells.trow_set(idx, row);
+            }
         }
     }
 
@@ -1715,6 +1757,9 @@ struct args_set_input_attn_mask {
 
     // every token of a sequence reuses the mask row of the first one (dspark draft blocks)
     bool block_uniform;
+
+    // per sequence, the ancestors of each row of its open tree pass
+    const std::vector<std::array<uint64_t, LLAMA_TREE_MAX>> & tree_anc;
 };
 
 template<typename T, bool causal, bool swa, bool is_2d, bool alibi>
@@ -1788,7 +1833,11 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
 
             auto & idxs = seq_idxs[seq_id];
 
-            if (!alibi) {
+            // a tree row sees the rows of its open pass that are its ancestors (and itself), whatever their positions
+            const int32_t  trow_i = ubatch->tree ? ubatch->tree[2*i] : -1;
+            const uint64_t anc_i  = trow_i >= 0 ? args.tree_anc[seq_id][trow_i] : 0;
+
+            if (!alibi && !ubatch->tree) {
                 if (seq_srct.find(seq_id) != seq_srct.end()) {
                     const uint32_t srct = seq_srct[seq_id];
 
@@ -1833,6 +1882,14 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
                 }
 
                 p0 = cells.pos_get(j);
+
+                if (cells.trow_get(j) >= 0) {
+                    if (((anc_i >> cells.trow_get(j)) & 1) == 0) {
+                        goto skip;
+                    }
+                    data[idst + c] = alibi ? llama_cast<T>(static_cast<float>(-std::abs(p0 - p1))) : mask_keep;
+                    continue;
+                }
 
                 if (!alibi) {
                     if (!prev) {
@@ -1982,6 +2039,7 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
             /*.n_tps            =*/ n_tps,
             /*.rows             =*/ rows,
             /*.block_uniform    =*/ attn_mask.block_uniform,
+            /*.tree_anc         =*/ tree_anc,
         };
 
         if (dst->type == GGML_TYPE_F16) {

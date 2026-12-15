@@ -173,6 +173,23 @@ ggml_tensor * llm_build_delta_net_base::build_conv_state_replay(
     }
     cb(hist, "conv_hist", il);
 
+    // [TAG_RECURRENT_TREE] every token its own window (its ancestors' inputs, or the tokens before it), as a seq of one
+    // token for ggml_ssm_conv; the history after the ubatch is written once the windows have read the old one
+    if (inp->tree_mode) {
+        GGML_ASSERT(n_conv == inp->n_conv);
+        ggml_tensor * all = ggml_concat(ctx0, hist, x, 1);
+        ggml_tensor * win = ggml_reshape_3d(ctx0, ggml_get_rows(ctx0, all, inp->tr_conv), channels, n_conv + 1, n_seq_tokens*n_seqs);
+        ggml_tensor * conv_input = ggml_cont(ctx0, ggml_transpose(ctx0, win));
+        cb(conv_input, "conv_input", il);
+        ggml_build_forward_expand(gf, conv_input);
+
+        ggml_tensor * hist_all = ggml_reshape_3d(ctx0, conv_states_all, channels, n_blk*n_hist, conv_states_all->ne[1]);
+        ggml_tensor * hist_dst = ggml_view_3d(ctx0, hist_all, channels, n_hist, n_seqs, hist_all->nb[1], hist_all->nb[2],
+                kv_head*hist_all->nb[2] + blk*n_hist*hist_all->nb[1]);
+        ggml_build_forward_expand(gf, ggml_cpy(ctx0, ggml_get_rows(ctx0, all, inp->tr_hist), hist_dst));
+        return conv_input;
+    }
+
     ggml_tensor * win_cols = n_conv == inp->rep_cols_r->ne[0] ? inp->rep_cols_r : inp->rep_cols_p;
     GGML_ASSERT(win_cols && win_cols->ne[0] == n_conv);
 
@@ -264,8 +281,22 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn_replay(
         store(b, cgb, n_pend);
     };
 
+    // [TAG_RECURRENT_TREE] an ordinary ubatch of a tree context replays the slots a closed pass kept, and commits all
+    if (inp->tree_mode && !inp->tree_ubatch) {
+        const auto in_order = [&](ggml_tensor * p) {
+            ggml_tensor * slots = ggml_reshape_3d(ctx0, p, p->ne[0]*p->ne[1], p->ne[2], n_seqs);
+            return ggml_reshape_4d(ctx0, ggml_get_rows(ctx0, slots, ggml_view_2d(ctx0, inp->rep_pend, p->ne[2], n_seqs, inp->rep_pend->nb[1], 0)),
+                    p->ne[0], p->ne[1], p->ne[2], n_seqs);
+        };
+        pk  = in_order(pk);
+        pv  = in_order(pv);
+        pgb = in_order(pgb);
+    }
+
     // the gdn op replays the kept pending tokens, then runs the new tokens
-    ggml_tensor * result = ggml_gated_delta_net_ext(ctx0, q, k, v, g, b, s, pk, pv, pgb, inp->rep_n, keep);
+    ggml_tensor * result = inp->tree_ubatch ?
+        ggml_gated_delta_net_tree(ctx0, q, k, v, g, b, s, pk, pv, pgb, inp->tr_idx) :
+        ggml_gated_delta_net_ext (ctx0, q, k, v, g, b, s, pk, pv, pgb, inp->rep_n, keep && !inp->tree_mode);
 
     ggml_tensor * output = ggml_view_4d(ctx0, result, S_v, H_v, n_seq_tokens, n_seqs,
             ggml_row_size(result->type, S_v),
@@ -279,7 +310,22 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn_replay(
             ggml_row_size(result->type, S_v*H_v*n_seq_tokens*n_seqs));
     ggml_build_forward_expand(gf, ggml_cpy(ctx0, new_state, state_dst));
 
-    store_inputs();
+    if (inp->tree_ubatch) {
+        // a row's inputs go to its slot; the betas as wide as the gates they are stored with
+        const auto store = [&](ggml_tensor * x, ggml_tensor * c, int64_t t0) {
+            GGML_ASSERT(x->ne[0] == c->ne[0] && x->nb[1] == x->ne[0]*x->nb[0]);
+            ggml_tensor * src = ggml_view_3d(ctx0, x, x->ne[0]*x->ne[1], n_seq_tokens, n_seqs, x->nb[2], x->nb[3], 0);
+            ggml_tensor * dst = ggml_view_3d(ctx0, c, c->ne[0]*c->ne[1], n_pend, n_seqs, c->nb[2], c->nb[3],
+                    kv_head*c->nb[3] + t0*c->nb[2]);
+            ggml_build_forward_expand(gf, ggml_set_rows(ctx0, dst, src, inp->tr_slots));
+        };
+        store(k, ck,  0);
+        store(v, cv,  0);
+        store(g, cgb, 0);
+        store(g0 == 1 ? b : ggml_repeat_4d(ctx0, b, g0, H_v, n_seq_tokens, n_seqs), cgb, n_pend);
+    } else if (!inp->tree_mode) {
+        store_inputs();
+    }
 
     return output;
 }

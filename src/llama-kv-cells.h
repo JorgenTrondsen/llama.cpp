@@ -81,6 +81,7 @@ public:
         for (uint32_t i = 0; i < pos.size(); ++i) {
             pos[i]   = -1;
             ext[i].reset();
+            trow[i]  = -1;
             shift[i] =  0;
             seq[i].reset();
         }
@@ -110,6 +111,7 @@ public:
     void resize(uint32_t n) {
         pos.resize(n);
         ext.resize(n);
+        trow.resize(n);
         shift.resize(n);
         seq.resize(n);
 
@@ -180,6 +182,7 @@ public:
 
             res.pos[j] = pos[idx];
             res.ext[j] = ext[idx];
+            res.trow[j] = trow[idx];
             res.seq[j] = seq[idx];
 
             assert(shift[idx] == 0);
@@ -199,6 +202,7 @@ public:
 
             res.pos[j] = pos[idx];
             res.ext[j] = ext[idx];
+            res.trow[j] = trow[idx];
             res.seq[j] = seq[idx];
 
             assert(shift[idx] == 0);
@@ -228,6 +232,7 @@ public:
 
             pos[idx] = other.pos[j];
             ext[idx] = other.ext[j];
+            trow[idx] = other.trow[j];
             seq[idx] = other.seq[j];
 
             if (pos[idx] != -1) {
@@ -259,6 +264,7 @@ public:
 
             pos[idx] = other.pos[j];
             ext[idx] = other.ext[j];
+            trow[idx] = other.trow[j];
             seq[idx] = other.seq[j];
 
             if (pos[idx] != -1) {
@@ -279,6 +285,7 @@ public:
 
         pos[i] = -1;
         ext[i].reset();
+        trow[i] = -1;
         shift[i] = 0;
 
         used.erase(i);
@@ -298,6 +305,7 @@ public:
         if (seq[i].none()) {
             pos[i] = -1;
             ext[i].reset();
+            trow[i] = -1;
             shift[i] = 0;
 
             used.erase(i);
@@ -349,6 +357,7 @@ public:
 
             pos[i] = -1;
             ext[i].reset();
+            trow[i] = -1;
             shift[i] = 0;
 
             used.erase(i);
@@ -565,6 +574,15 @@ public:
         ext[i] = p;
     }
 
+    // the row of the cell in its sequence's open tree pass, -1 if none (see llama_batch_ext_set_tree)
+    int8_t trow_get(uint32_t i) const {
+        return trow[i];
+    }
+
+    void trow_set(uint32_t i, int8_t r) {
+        trow[i] = r;
+    }
+
     // pos[i] = pos[i] + d
     // sets "has_shift" to true
     // note: call only if the cell is not empty
@@ -582,6 +600,7 @@ public:
         if (pos[i] < 0) {
             seq[i].reset();
             pos[i] = -1;
+            trow[i] = -1;
             shift[i] = 0;
 
             used.erase(i);
@@ -623,6 +642,8 @@ private:
 
     // stores extra info per cell
     std::vector<llama_kv_cell_ext> ext;
+
+    std::vector<int8_t> trow;
 
     // this array accumulates any applied shifts to the pos array since the last reset_shift() call
     // this is used to queue multiple updates to the pos array, which in the end can be applied in one go:
