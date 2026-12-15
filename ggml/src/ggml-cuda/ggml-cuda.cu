@@ -4980,11 +4980,31 @@ ggml_backend_reg_t ggml_backend_cuda_reg() {
     return &reg;
 }
 
+// The driver backs the stack limit (1 KiB by default) for every thread the GPU can run: 216 MiB on an A100. It also
+// raises the limit by itself when a kernel needs more, as the stack of every kernel here is known at compile time (no
+// recursion, at most 280 bytes), so start from 0.
+static void ggml_cuda_trim_stack(int device) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    static std::once_flag once[GGML_CUDA_MAX_DEVICES];
+    std::call_once(once[ggml_cuda_get_physical_device(device)], [device]() {
+        ggml_cuda_set_device(device);
+        if (cudaDeviceSetLimit(cudaLimitStackSize, 0) != cudaSuccess) {
+            (void) cudaGetLastError();
+            GGML_LOG_WARN("%s: the stack limit of device %d stays at its default\n", __func__, device);
+        }
+    });
+#else
+    GGML_UNUSED(device);
+#endif
+}
+
 ggml_backend_t ggml_backend_cuda_init(int device) {
     if (device < 0 || device >= ggml_backend_cuda_get_device_count()) {
         GGML_LOG_ERROR("%s: invalid device %d\n", __func__, device);
         return nullptr;
     }
+
+    ggml_cuda_trim_stack(device);
 
     ggml_backend_cuda_context * ctx = new ggml_backend_cuda_context(device);
     if (ctx == nullptr) {
