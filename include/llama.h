@@ -365,6 +365,13 @@ extern "C" {
         bool no_host;         // bypass host buffer allowing extra buffers to be used
         bool no_alloc;        // only load metadata and simulate memory allocations
         bool load_mtp;        // whether to load MTP layers
+
+        // the layers this model holds, [layer_start, layer_end) (layer_end < 0: through the last; the last range also
+        // holds the MTP layers and the output). Other layers are phantoms: shape only, never loaded or allocated, and
+        // a context's graph drops every op that needs one; a range not starting at 0 takes llama_batch.embd as layer
+        // layer_start's input, one not ending at the last gives layer layer_end's input as its embeddings.
+        int32_t layer_start;
+        int32_t layer_end;
     };
 
     struct llama_sampler_seq_config {

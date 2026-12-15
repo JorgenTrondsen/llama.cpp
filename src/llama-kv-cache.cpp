@@ -222,7 +222,8 @@ llama_kv_cache::llama_kv_cache(
 
         LLAMA_LOG_DEBUG("%s: layer %3d: dev = %s\n", __func__, il, dev_name);
 
-        ggml_context * ctx = ctx_for_buft(buft);
+        // a layer the model doesn't hold: shape only, never allocated (its ops are dropped from the graph)
+        ggml_context * ctx = model.holds_layer(il) ? ctx_for_buft(buft) : ctxs_bufs.phantom_ctx((2 + 2*n_stream)*hparams.n_layer_all);
         if (!ctx) {
             throw std::runtime_error("failed to create ggml context for kv cache");
         }
@@ -248,6 +249,8 @@ llama_kv_cache::llama_kv_cache(
 
         layers.push_back({ il, k, v, model.layers[il].k_cache_s, model.layers[il].v_cache_s, k_stream, v_stream, });
     }
+
+    ctxs_bufs.mark_phantoms();
 
     if (reuse) {
         LLAMA_LOG_DEBUG("%s: reusing layers:\n", __func__);
@@ -387,7 +390,8 @@ void llama_kv_cache::init_rotation(const char * name_tag) {
                 continue;
             }
 
-            const auto buft = ggml_backend_buffer_get_type(cache->buffer);
+            // a layer the model doesn't hold has no buffer, but its graph needs the matrix until it is cut
+            const auto buft = cache->buffer ? ggml_backend_buffer_get_type(cache->buffer) : ggml_backend_cpu_buffer_type();
             auto & ctx = ctx_map[buft];
             if (!ctx) {
                 ggml_init_params params = { 2*layers.size()*ggml_tensor_overhead(), nullptr, true };
@@ -2250,7 +2254,7 @@ size_t llama_kv_cache::size_k_bytes() const {
     size_t size_k_bytes = 0;
 
     for (const auto & layer : layers) {
-        size_k_bytes += ggml_nbytes(layer.k);
+        size_k_bytes += layer.k->buffer ? ggml_nbytes(layer.k) : 0;
     }
 
     return size_k_bytes;
@@ -2260,7 +2264,7 @@ size_t llama_kv_cache::size_v_bytes() const {
     size_t size_v_bytes = 0;
 
     for (const auto & layer : layers) {
-        size_v_bytes += layer.v ? ggml_nbytes(layer.v) : 0;
+        size_v_bytes += layer.v && layer.v->buffer ? ggml_nbytes(layer.v) : 0;
     }
 
     return size_v_bytes;

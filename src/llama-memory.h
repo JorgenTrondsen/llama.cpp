@@ -40,6 +40,11 @@ struct llama_memory_bufs {
     // returns the buffer, for logging
     ggml_backend_buffer_t emplace(ggml_context_ptr ctx, ggml_backend_buffer_type_t buft, const char * name);
 
+    // a context for up to n tensors of layers the model doesn't hold (llama_model_params.layer_start, layer_end): shape
+    // only, never allocated; mark_phantoms flags them once they are made
+    ggml_context * phantom_ctx(size_t n);
+    void mark_phantoms();
+
     // the memory used by the tensors: the buffer sizes, or the simulated sizes if no_alloc is set
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
 
@@ -56,6 +61,8 @@ struct llama_memory_bufs {
     std::vector<std::pair<ggml_context_ptr, ggml_backend_buffer_ptr>> bufs;
 
     const bool no_alloc;
+
+    ggml_context_ptr phantoms;
 };
 
 enum llama_memory_status {

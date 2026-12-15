@@ -97,6 +97,19 @@ ggml_backend_buffer_t llama_memory_bufs::emplace(ggml_context_ptr ctx, ggml_back
     return bufs.back().second.get();
 }
 
+ggml_context * llama_memory_bufs::phantom_ctx(size_t n) {
+    if (!phantoms) {
+        phantoms.reset(ggml_init({ n*ggml_tensor_overhead(), nullptr, /*.no_alloc =*/ true }));
+    }
+    return phantoms.get();
+}
+
+void llama_memory_bufs::mark_phantoms() {
+    for (ggml_tensor * t = phantoms ? ggml_get_first_tensor(phantoms.get()) : nullptr; t; t = ggml_get_next_tensor(phantoms.get(), t)) {
+        t->flags |= GGML_TENSOR_FLAG_PHANTOM;
+    }
+}
+
 std::map<ggml_backend_buffer_type_t, size_t> llama_memory_bufs::memory_breakdown() const {
     std::map<ggml_backend_buffer_type_t, size_t> ret;
     for (const auto & [ctx, buf] : bufs) {

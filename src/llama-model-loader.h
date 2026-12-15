@@ -10,6 +10,7 @@
 #include "ggml-cpp.h"
 
 #include <cstddef>
+#include <functional>
 #include <cstring>
 #include <map>
 #include <set>
@@ -162,6 +163,11 @@ struct llama_model_loader {
     };
 
     std::map<ctx_key, ggml_context_ptr, ctx_key_comparator> ctx_map;
+
+    // tensors of layers the model doesn't hold (llama_model_params.layer_start, layer_end): created here, shape only,
+    // never allocated or loaded
+    std::function<bool(const LLM_TN_IMPL & tn)> is_phantom;
+    ggml_context_ptr ctx_phantom;
 
     // buffer types of the matmul weights, their scales are placed with them
     std::unordered_map<std::string, ggml_backend_buffer_type_t> matmul_weight_bufts;

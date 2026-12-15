@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <cinttypes>
+#include <unordered_set>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -1870,6 +1871,87 @@ bool llama_context::set_adapter_cvec(
     return res;
 }
 
+// a model holding some layers only (llama_model_params.layer_start, layer_end): layer layer_start reads the embeddings
+// input (llama_batch.embd) instead of the layer before, layer layer_end's input is the output (as embeddings), and every
+// op that needs a phantom (a weight, cache or state of a layer the model doesn't hold) goes, with all after it. The MTP
+// graph (a draft context on the last range) runs the MTP layers alone: nothing to cut.
+static void llama_graph_cut(llm_graph_result * res, ggml_cgraph * gf, const llama_model & model, llm_graph_type gtype) {
+    if (gf == nullptr || !model.is_partial() || gtype == LLM_GRAPH_TYPE_DECODER_MTP) {
+        return;
+    }
+    const bool first = model.layer_begin() == 0;
+    const bool last  = model.layer_end()   == (int32_t) model.hparams.n_layer();
+
+    // a layer's input: as the architecture records it, else the output of the layer before, by its name
+    const auto layer_inp = [&](int32_t il) {
+        ggml_tensor * t = res->get_layer_inp(il);
+        return t ? t : ggml_graph_get_tensor(gf, format("l_out-%d", il - 1).c_str());
+    };
+    ggml_tensor * in  = first ? nullptr : layer_inp(model.layer_begin());
+    ggml_tensor * out = last  ? res->t_logits : layer_inp(model.layer_end());
+    ggml_tensor * x   = nullptr; // what replaces in
+    for (auto & inp : res->inputs) {
+        if (auto * e = dynamic_cast<llm_graph_input_embd *>(inp.get())) {
+            x = first ? nullptr : e->embd;
+        }
+    }
+
+    // gone: what needs a phantom, or the token embeddings, whose place the hidden states take
+    std::unordered_set<const ggml_tensor *> gone;
+    std::vector<ggml_tensor *> keep;
+    if (!first) {
+        gone  = { x, res->t_inp_embd };
+        keep  = { x };
+    }
+    bool ok = out && (first || (in && x && ggml_are_same_shape(in, x)));
+    for (int i = 0; i < ggml_graph_n_nodes(gf); i++) {
+        ggml_tensor * node = ggml_graph_node(gf, i);
+        bool runs = true;
+        const auto use = [&](ggml_tensor *& t) {
+            if (t && t == in) {
+                t = x;
+            } else if (t) {
+                runs = runs && !(t->flags & GGML_TENSOR_FLAG_PHANTOM) && !gone.count(t);
+                if (t->flags & GGML_TENSOR_FLAG_INPUT) {
+                    keep.push_back(t); // set_input writes every input, used or not
+                }
+            }
+        };
+        std::for_each(node->src, node->src + GGML_MAX_SRC, use);
+        use(node->view_src);
+        if (runs) {
+            keep.push_back(node);
+        } else {
+            gone.insert(node);
+            ok = ok && !(node->view_src && node->view_src->buffer); // a write to a cache the model holds
+        }
+    }
+    if (!ok || gone.count(out)) {
+        throw std::runtime_error("this model's layers pass on more than one hidden state: it can't be held in ranges of layers");
+    }
+
+    // the same nodes in the same order, with their flags
+    ggml_graph_clear(gf);
+    for (ggml_tensor * t : keep) {
+        ggml_build_forward_order(gf, t);
+    }
+    auto & fused = res->fused_nodes;
+    fused.erase(std::remove_if(fused.begin(), fused.end(), [&](const auto & f) { return gone.count(f.tensor) != 0; }), fused.end());
+
+    if (!last) {
+        ggml_set_output(out);
+        res->t_embd        = out;
+        res->t_logits      = nullptr;
+        res->t_embd_pooled = nullptr;
+        res->t_h_nextn     = nullptr;
+        res->t_sampled.clear();
+        res->t_sampled_probs.clear();
+        res->t_sampled_logits.clear();
+        res->t_candidates.clear();
+        res->t_sampling_all.clear();
+    }
+}
+
 llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
     if (mctx && !mctx->apply()) {
         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
@@ -1898,6 +1980,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         //const auto t_start_us = ggml_time_us();
 
         gf = model.build_graph(gparams);
+        llama_graph_cut(res, gf, model, gparams.gtype);
 
         //LLAMA_LOG_INFO("graph build time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
 
@@ -3119,6 +3202,7 @@ ggml_cgraph * llama_context::graph_reserve(
     res->reset();
 
     auto * gf = model.build_graph(gparams);
+    llama_graph_cut(res, gf, model, gparams.gtype);
 
     // check the graph before scheduling: cross-backend copies break the producer chain that the check follows
     if (!hadamard_verified && gf && (!model.hdmd.rot.empty() || !model.hdmd.inv.empty())) {

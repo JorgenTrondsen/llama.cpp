@@ -1055,6 +1055,12 @@ struct llama_model {
 
     bool has_tensor_overrides() const;
 
+    // the layers this model holds (llama_model_params.layer_start, layer_end): others are phantoms
+    int32_t layer_begin() const;
+    int32_t layer_end()   const;
+    bool    is_partial()  const;
+    bool    holds_layer(int32_t il) const;
+
     const struct ggml_tensor * get_tensor(const char * name) const;
 
     // the RoPE of a layer, used by both the model graph and the K-shift

@@ -99,7 +99,8 @@ llama_memory_recurrent::llama_memory_recurrent(
 
         LLAMA_LOG_DEBUG("%s, layer %3d: dev = %s\n", __func__, i, dev_name);
 
-        ggml_context * ctx = ctx_for_buft(buft);
+        // a layer the model doesn't hold: shape only, never allocated (its ops are dropped from the graph)
+        ggml_context * ctx = model.holds_layer(i) ? ctx_for_buft(buft) : ctxs_bufs.phantom_ctx(6*hparams.n_layer_all);
         if (!ctx) {
             throw std::runtime_error("failed to create ggml context for rs cache");
         }
@@ -147,6 +148,8 @@ llama_memory_recurrent::llama_memory_recurrent(
             p_l[i] = p;
         }
     }
+
+    ctxs_bufs.mark_phantoms();
 
     // allocate the tensors and initialize the buffers to avoid NaNs in the padding
     for (auto & [buft, ctx] : ctx_map) {
@@ -803,7 +806,7 @@ size_t llama_memory_recurrent::size_r_bytes() const {
 
     for (const auto & r : r_l) {
         if (r != nullptr) {
-            size_r_bytes += ggml_nbytes(r);
+            size_r_bytes += r->buffer ? ggml_nbytes(r) : 0;
         }
     }
 
@@ -816,14 +819,14 @@ size_t llama_memory_recurrent::size_s_bytes() const {
 
     for (const auto & s : s_l) {
         if (s != nullptr) {
-            size_s_bytes += ggml_nbytes(s);
+            size_s_bytes += s->buffer ? ggml_nbytes(s) : 0;
         }
     }
 
     for (const auto * sp : { &spk_l, &spv_l, &spgb_l }) {
         for (const auto & s : *sp) {
             if (s != nullptr) {
-                size_s_bytes += ggml_nbytes(s);
+                size_s_bytes += s->buffer ? ggml_nbytes(s) : 0;
             }
         }
     }
@@ -836,7 +839,7 @@ size_t llama_memory_recurrent::size_p_bytes() const {
 
     for (const auto & p : p_l) {
         if (p != nullptr) {
-            size_p_bytes += ggml_nbytes(p);
+            size_p_bytes += p->buffer ? ggml_nbytes(p) : 0;
         }
     }
 
