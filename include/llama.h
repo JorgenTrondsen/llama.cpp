@@ -613,11 +613,6 @@ extern "C" {
     LLAMA_API int32_t llama_model_n_embd_out   (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_layer      (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_layer_nextn(const struct llama_model * model);
-
-    // The MTP layers' output reads only the rows of these tokens (a copy of them, on the output's device), so a draft
-    // step costs that share of the output read; a drafted token is still an id of the whole vocabulary. Call before
-    // creating the MTP context. false if not done.
-    LLAMA_API bool llama_model_set_draft_vocab(struct llama_model * model, const int32_t * ids, int32_t n_ids);
     LLAMA_API int32_t llama_model_n_layer_swa  (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_head       (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_head_kv    (const struct llama_model * model);
