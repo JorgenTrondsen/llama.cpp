@@ -1981,15 +1981,18 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         n_reused++;
     } else {
         gf_res_prev_active = nullptr;
-        res->reset();
 
         ggml_backend_sched_reset(sched.get());
         ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
 
         //const auto t_start_us = ggml_time_us();
 
-        gf = model.build_graph(gparams);
-        llama_graph_cut(res, gf, model, gparams.gtype);
+        if (graph_reuse_disable || !res->sizes_restore(gparams)) {
+            res->reset();
+            gf = model.build_graph(gparams);
+            llama_graph_cut(res, gf, model, gparams.gtype);
+            res->sizes_save();
+        }
 
         //LLAMA_LOG_INFO("graph build time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
 

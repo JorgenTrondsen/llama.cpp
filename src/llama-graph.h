@@ -266,7 +266,7 @@ public:
     const llama_hparams hparams;
     const llama_cparams cparams;
 
-    const uint32_t n_outputs;
+    uint32_t n_outputs;
 };
 
 // random expert ids for the MoE GEMMs, for benchmarks only (env: LLAMA_MOE_RANDOM_ROUTING)
@@ -1066,6 +1066,12 @@ public:
     // return true if the graph was updated and can be reused
     bool can_reuse(const llm_graph_params & params);
 
+    // ubatches of other sizes often need the same graph with other tensor sizes
+    // sizes_save() stores the tensors of a new graph, sizes_restore() returns true if it could turn the graph into a stored one
+    // note: the restored graph must be allocated
+    void sizes_save();
+    bool sizes_restore(const llm_graph_params & params);
+
     llm_graph_input_i * add_input(llm_graph_input_ptr input);
 
     void add_fused_node(llm_graph_fused_node result);
@@ -1119,6 +1125,12 @@ private:
     // we will use this to determine whether the graph can be reused by comparing them with the new parameters
     // note: these are updated after constructing the new graph
     llm_graph_params params;
+
+    struct graph_sizes {
+        llm_graph_params params;
+        std::vector<std::pair<ggml_tensor *, ggml_tensor>> tensors; // address and content before allocation
+    };
+    std::vector<graph_sizes> sizes;
 
     // env: LLAMA_GRAPH_RESULT_DEBUG
     int debug = 0;

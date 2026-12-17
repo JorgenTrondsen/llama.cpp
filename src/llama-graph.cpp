@@ -393,11 +393,9 @@ void llm_graph_input_out_ids::set_input(const llama_ubatch * ubatch) {
 }
 
 bool llm_graph_input_out_ids::can_reuse(const llm_graph_params & params) {
-    bool res = true;
+    n_outputs = params.n_outputs;
 
-    res &= n_outputs == params.n_outputs;
-
-    return res;
+    return out_ids->ne[0] == n_outputs;
 }
 
 void llm_graph_input_moe_ids::set_input(const llama_ubatch * ubatch) {
@@ -1704,6 +1702,7 @@ int64_t llm_graph_result::get_max_nodes() const {
 
 void llm_graph_result::set_max_nodes(int64_t max_nodes) {
     this->max_nodes = max_nodes;
+    sizes.clear();
 }
 
 void llm_graph_result::reset() {
@@ -1818,6 +1817,79 @@ bool llm_graph_result::can_reuse(const llm_graph_params & params) {
     }
 
     return res;
+}
+
+void llm_graph_result::sizes_save() {
+    graph_sizes cur = { params, {} };
+    cur.params.ubatch.data.reset(); // only the shape of the ubatch is needed
+
+    // the same operations give the same tensor addresses
+    const uint8_t * buf_start = buf_compute_meta.get();
+    const uint8_t * buf_end   = buf_start + buf_compute_meta_size;
+
+    std::unordered_set<const ggml_tensor *> seen;
+    const auto add = [&](ggml_tensor * t) {
+        const uint8_t * ptr = (const uint8_t *) t;
+        if (ptr >= buf_start && ptr < buf_end && seen.insert(t).second) {
+            cur.tensors.emplace_back(t, *t);
+        }
+    };
+    for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
+        ggml_tensor * node = ggml_graph_node(gf, i);
+        add(node);
+        add(node->view_src);
+        for (int j = 0; j < GGML_MAX_SRC; ++j) {
+            add(node->src[j]);
+        }
+    }
+    // a graph that was cut may not use all inputs
+    for (ggml_tensor * t = ggml_get_first_tensor(ctx_compute.get()); t; t = ggml_get_next_tensor(ctx_compute.get(), t)) {
+        if (t->flags & GGML_TENSOR_FLAG_INPUT) {
+            add(t);
+        }
+    }
+
+    // drop the stored sizes if they are from a graph with other operations
+    if (!sizes.empty()) {
+        const auto & prev = sizes[0].tensors;
+        bool same = prev.size() == cur.tensors.size();
+        for (size_t i = 0; same && i < prev.size(); ++i) {
+            const ggml_tensor & a = prev[i].second;
+            const ggml_tensor & b = cur.tensors[i].second;
+            same = prev[i].first == cur.tensors[i].first && a.op == b.op && a.view_src == b.view_src && memcmp(a.src, b.src, sizeof(a.src)) == 0;
+        }
+        if (!same) {
+            sizes.clear();
+        }
+    }
+    if (sizes.size() == 64) {
+        sizes.erase(sizes.begin());
+    }
+    sizes.push_back(std::move(cur));
+}
+
+bool llm_graph_result::sizes_restore(const llm_graph_params & params) {
+    if (inputs.empty()) {
+        return false;
+    }
+    for (const auto & cur : sizes) {
+        if (cur.params.ubatch.n_tokens != params.ubatch.n_tokens || cur.params.n_outputs != params.n_outputs) {
+            continue;
+        }
+        for (const auto & [t, saved] : cur.tensors) {
+            ggml_backend_buffer * buffer = t->buffer;
+            *t = saved;
+            t->buffer = buffer; // can_reuse() skips the inputs without a buffer
+        }
+        this->params = cur.params;
+        if (can_reuse(params)) {
+            for (const auto & [t, saved] : cur.tensors) {
+                t->buffer = saved.buffer;
+            }
+            return true;
+        }
+    }
+    return false;
 }
 
 llm_graph_input_i * llm_graph_result::add_input(llm_graph_input_ptr input) {
