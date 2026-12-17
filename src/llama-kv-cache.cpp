@@ -224,8 +224,7 @@ llama_kv_cache::llama_kv_cache(
 
         LLAMA_LOG_DEBUG("%s: layer %3d: dev = %s\n", __func__, il, dev_name);
 
-        // a layer the model doesn't hold: shape only, never allocated (its ops are dropped from the graph)
-        ggml_context * ctx = model.holds_layer(il) ? ctx_for_buft(buft) : ctxs_bufs.phantom_ctx((2 + 2*n_stream)*hparams.n_layer_all);
+        ggml_context * ctx = model.has_layer(il) ? ctx_for_buft(buft) : ctxs_bufs.phantom_ctx((2 + 2*n_stream)*hparams.n_layer_all);
         if (!ctx) {
             throw std::runtime_error("failed to create ggml context for kv cache");
         }
@@ -252,7 +251,7 @@ llama_kv_cache::llama_kv_cache(
         layers.push_back({ il, k, v, model.layers[il].k_cache_s, model.layers[il].v_cache_s, k_stream, v_stream, });
     }
 
-    ctxs_bufs.mark_phantoms();
+    ctxs_bufs.phantom_mark();
 
     if (reuse) {
         LLAMA_LOG_DEBUG("%s: reusing layers:\n", __func__);
@@ -392,7 +391,7 @@ void llama_kv_cache::init_rotation(const char * name_tag) {
                 continue;
             }
 
-            // a layer the model doesn't hold has no buffer, but its graph needs the matrix until it is cut
+            // no buffer if the layer is not loaded
             const auto buft = cache->buffer ? ggml_backend_buffer_get_type(cache->buffer) : ggml_backend_cpu_buffer_type();
             auto & ctx = ctx_map[buft];
             if (!ctx) {
@@ -630,12 +629,11 @@ bool llama_kv_cache::seq_tree_keep(llama_seq_id seq_id, uint64_t rows) {
     uint32_t new_head = cells.size();
 
     for (uint32_t i = 0; i < cells.size(); ++i) {
-        const int8_t r = cells.trow_get(i);
-        if (r < 0 || cells.is_empty(i) || !cells.seq_has(i, seq_id)) {
+        if (cells.is_empty(i) || cells.ext_get(i).tree_row < 0 || !cells.seq_has(i, seq_id)) {
             continue;
         }
-        if ((rows >> r) & 1) {
-            cells.trow_set(i, -1);
+        if ((rows >> cells.ext_get(i).tree_row) & 1) {
+            cells.tree_row_set(i, -1);
         } else if (cells.seq_rm(i, seq_id) && new_head == cells.size()) {
             new_head = i;
         }
@@ -1249,12 +1247,12 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
                 cells.seq_add(idx, ubatch.seq_id[i][s]);
             }
 
-            if (ubatch.tree && ubatch.tree[2*i] >= 0) {
-                const int32_t row = ubatch.tree[2*i];
-                const int32_t par = ubatch.tree[2*i + 1];
+            const int32_t tree_row = ubatch.tree ? ubatch.tree[2*i] : -1;
+            cells.tree_row_set(idx, tree_row);
+            if (tree_row >= 0) {
+                const int32_t parent = ubatch.tree[2*i + 1];
                 auto & anc = tree_anc[ubatch.seq_id[i][0]];
-                anc[row] = (par >= 0 ? anc[par] : 0) | (1ull << row);
-                cells.trow_set(idx, row);
+                anc[tree_row] = (parent >= 0 ? anc[parent] : 0) | (1ull << tree_row);
             }
         }
     }
@@ -1376,7 +1374,8 @@ uint32_t llama_kv_cache::get_n_kv(const slot_info & sinfo) const {
 }
 
 uint32_t llama_kv_cache::get_n_kv_slices(const llama_ubatch & ubatch) {
-    if (ubatch.n_seqs_unq == 1) {
+    // tree rows: one slice, to reuse the graph for rows of any sequences
+    if (ubatch.n_seqs_unq == 1 || ubatch.tree) {
         return 1;
     }
 
@@ -1447,7 +1446,7 @@ uint32_t llama_kv_cache::get_n_kv_rows(const llama_ubatch & ubatch) const {
 
     const auto & cells = v_cells[0];
 
-    const uint32_t n_pad_cur = 256;
+    uint32_t n_pad_cur = 256;
 
     uint32_t n_max = 0;
 
@@ -1464,6 +1463,10 @@ uint32_t llama_kv_cache::get_n_kv_rows(const llama_ubatch & ubatch) const {
     }
 
     // pad like n_kv so that the graph can be reused
+    // use powers of 2 for tree rows, their sequences change with every ubatch
+    while (ubatch.tree && n_pad_cur < n_max) {
+        n_pad_cur *= 2;
+    }
     // never 0, it means that kv_rows are not used (f.ex. the sequences have no cells yet in a cache that shares the cells of another one)
     return std::min(std::max(n_pad_cur, GGML_PAD(n_max, n_pad_cur)), get_size());
 }
@@ -1758,8 +1761,7 @@ struct args_set_input_attn_mask {
     // every token of a sequence reuses the mask row of the first one (dspark draft blocks)
     bool block_uniform;
 
-    // per sequence, the ancestors of each row of its open tree pass
-    const std::vector<std::array<uint64_t, LLAMA_TREE_MAX>> & tree_anc;
+    const std::vector<std::array<uint64_t, LLAMA_MAX_TREE_ROWS>> & tree_anc;
 };
 
 template<typename T, bool causal, bool swa, bool is_2d, bool alibi>
@@ -1833,9 +1835,9 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
 
             auto & idxs = seq_idxs[seq_id];
 
-            // a tree row sees the rows of its open pass that are its ancestors (and itself), whatever their positions
-            const int32_t  trow_i = ubatch->tree ? ubatch->tree[2*i] : -1;
-            const uint64_t anc_i  = trow_i >= 0 ? args.tree_anc[seq_id][trow_i] : 0;
+            // rows of the open tree pass that the token sees
+            const int32_t  tree_row = ubatch->tree ? ubatch->tree[2*i] : -1;
+            const uint64_t tree_anc = tree_row >= 0 ? args.tree_anc[seq_id][tree_row] : 0;
 
             if (!alibi && !ubatch->tree) {
                 if (seq_srct.find(seq_id) != seq_srct.end()) {
@@ -1883,8 +1885,8 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
 
                 p0 = cells.pos_get(j);
 
-                if (cells.trow_get(j) >= 0) {
-                    if (((anc_i >> cells.trow_get(j)) & 1) == 0) {
+                if (cells.ext_get(j).tree_row >= 0) {
+                    if (((tree_anc >> cells.ext_get(j).tree_row) & 1) == 0) {
                         goto skip;
                     }
                     data[idst + c] = alibi ? llama_cast<T>(static_cast<float>(-std::abs(p0 - p1))) : mask_keep;

@@ -6,6 +6,7 @@
 
 #include "llama.h"
 #include "llama-arch.h"
+#include "llama-cparams.h"
 
 #include <cstdint>
 #include <map>
@@ -156,6 +157,18 @@ LLAMA_API uint32_t llama_n_spans_max(const struct llama_context * ctx);
 // entries packed after a shared prefix in one sequence, contexts without memory only
 // 0 (default) is seen by all, scope k > 0 is hidden from other scopes in full attn layers
 LLAMA_API bool llama_batch_ext_set_attn_scope(struct llama_batch_ext * batch, int32_t idx, int32_t scope);
+
+// tree pass: decode a tree of draft tokens, each token sees the tokens before the pass and its own ancestors only
+// row    : index of the token in the open tree pass of its sequence, row 0 opens a new one
+// parent : row of the previous token (< row), -1 if it comes before the pass
+// note: the position of a row is the position of row 0 plus its depth
+//       with kv_unified, a batch can have rows of many sequences
+//       recurrent models need llama_context_params.rs_tree
+LLAMA_API bool llama_batch_ext_set_tree(struct llama_batch_ext * batch, int32_t idx, int32_t row, int32_t parent);
+
+// close the open tree pass of a sequence: keep the rows set in the bit mask (a path from row 0), remove the others
+// rows == 0 without an open pass only tells if the memory supports tree passes
+LLAMA_API bool llama_memory_seq_tree_keep(llama_memory_t mem, llama_seq_id seq_id, uint64_t rows);
 
 // Label of option i of a decision model ("<arch>.decision.labels"), nullptr past the last one
 LLAMA_API const char * llama_model_decision_label(const struct llama_model * model, uint32_t i);

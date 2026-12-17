@@ -2927,6 +2927,9 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
         case GGML_OP_GATED_DELTA_NET:
             ggml_cuda_op_gated_delta_net(ctx, dst);
             break;
+        case GGML_OP_GATED_DELTA_NET_TREE:
+            ggml_cuda_op_gated_delta_net_tree(ctx, dst);
+            break;
         case GGML_OP_DSV4_HC_COMB:
             ggml_cuda_op_dsv4_hc_comb(ctx, dst);
             break;
@@ -4683,6 +4686,11 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             return true;
         case GGML_OP_GATED_DELTA_NET:
             return ggml_are_same_stride(op->src[0], op->src[1]);
+        case GGML_OP_GATED_DELTA_NET_TREE:
+            {
+                const int64_t S_v = op->src[1]->ne[0];
+                return S_v == 16 || S_v == 32 || S_v == 64 || S_v == 128;
+            }
         case GGML_OP_DSV4_HC_COMB:
             return op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 &&
                 op->src[2]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32;
@@ -4980,9 +4988,8 @@ ggml_backend_reg_t ggml_backend_cuda_reg() {
     return &reg;
 }
 
-// The driver backs the stack limit (1 KiB by default) for every thread the GPU can run: 216 MiB on an A100. It also
-// raises the limit by itself when a kernel needs more, as the stack of every kernel here is known at compile time (no
-// recursion, at most 280 bytes), so start from 0.
+// the driver reserves the stack limit (1 KiB by default) for every thread the GPU can run, 216 MiB on an A100
+// it raises the limit when a kernel needs more, so start from 0
 static void ggml_cuda_trim_stack(int device) {
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     static std::once_flag once[GGML_CUDA_MAX_DEVICES];
@@ -4990,7 +4997,7 @@ static void ggml_cuda_trim_stack(int device) {
         ggml_cuda_set_device(device);
         if (cudaDeviceSetLimit(cudaLimitStackSize, 0) != cudaSuccess) {
             (void) cudaGetLastError();
-            GGML_LOG_WARN("%s: the stack limit of device %d stays at its default\n", __func__, device);
+            GGML_LOG_WARN("%s: failed to lower the stack limit of device %d\n", __func__, device);
         }
     });
 #else

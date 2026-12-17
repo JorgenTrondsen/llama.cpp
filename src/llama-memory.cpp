@@ -104,9 +104,11 @@ ggml_context * llama_memory_bufs::phantom_ctx(size_t n) {
     return phantoms.get();
 }
 
-void llama_memory_bufs::mark_phantoms() {
-    for (ggml_tensor * t = phantoms ? ggml_get_first_tensor(phantoms.get()) : nullptr; t; t = ggml_get_next_tensor(phantoms.get(), t)) {
-        t->flags |= GGML_TENSOR_FLAG_PHANTOM;
+void llama_memory_bufs::phantom_mark() {
+    if (phantoms) {
+        for (ggml_tensor * t = ggml_get_first_tensor(phantoms.get()); t; t = ggml_get_next_tensor(phantoms.get(), t)) {
+            t->flags |= GGML_TENSOR_FLAG_PHANTOM;
+        }
     }
 }
 

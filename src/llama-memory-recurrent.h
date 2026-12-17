@@ -4,8 +4,8 @@
 #include "llama-graph.h"
 #include "llama-memory.h"
 
-#include <map>
 #include <array>
+#include <map>
 #include <set>
 #include <vector>
 
@@ -63,6 +63,7 @@ public:
 
     // find a contiguous slot of memory cells and emplace the ubatch there
     bool find_slot(const llama_ubatch & ubatch);
+    bool find_slot_tree(const llama_ubatch & ubatch);
 
     bool get_can_shift() const override;
 
@@ -83,8 +84,10 @@ public:
 
     // deferred commit: keep one state plane plus the inputs of the last ubatch, replay the accepted part in the next ubatch
     bool rs_replay = false;
-    // rs_replay of tree passes [TAG_RECURRENT_TREE] (llama_batch_ext_set_tree): a pass's rows are pending in the slots of
-    // their row ids
+    // [TAG_RECURRENT_TREE]
+    // rs_replay for tree passes, every token is a row of a tree
+    // the cell of a sequence is cells[seq_id], the inputs of each row wait in the pending slot with the index of the row
+    // the rows that are kept are committed to the state when the next pass opens
     bool rs_tree = false;
 
     void set_rs_idx(llama_seq_id seq_id, uint32_t idx);
@@ -110,16 +113,15 @@ public:
         uint32_t rs_pend = 0;
         uint32_t rs_rep  = 0;
 
-        // rs_tree: the parents of the open pass's rows (-1: before the pass, -2: no such row), the position of its row 0,
-        // and the rows a closed pass kept, in order, for the next ubatch to commit. Of the current ubatch: the rows it
-        // commits, and its first tree row (-1: an ordinary ubatch)
+        // rs_tree: the open tree pass
         struct tree_pass {
-            std::array<int8_t, LLAMA_TREE_MAX> par;
+            std::array<int8_t, LLAMA_MAX_TREE_ROWS> parent; // -1 = before the pass, -2 = no such row
             llama_pos pos0 = -1;
-            std::vector<int8_t> kept, commit;
-            int32_t row0 = -1;
 
-            tree_pass() { par.fill(-2); }
+            std::vector<int8_t> kept;   // rows kept by the last pass, not committed yet
+            std::vector<int8_t> commit; // rows committed when this pass opened
+
+            tree_pass() { parent.fill(-2); }
         } tree;
 
         std::set<llama_seq_id> seq_id;
@@ -225,7 +227,7 @@ public:
     bool     get_rs_snapshots() const; // rollback keeps per-seq snapshots: the states are never in place
     uint32_t get_rs_rep(int i) const; // pending tokens replayed by ubatch seq i
     bool     get_rs_tree() const;
-    const llama_memory_recurrent::mem_cell & get_cell(int i) const; // the cell of ubatch seq i
+    const llama_memory_recurrent::mem_cell & get_cell(int i) const;
 
 private:
     const llama_memory_status status;

@@ -7,6 +7,9 @@
 
 #define LLAMA_MAX_SEQ 256
 
+// rows of a tree pass, see llama_batch_ext_set_tree()
+#define LLAMA_MAX_TREE_ROWS 64
+
 struct llama_cparams {
     uint32_t n_ctx;           // context size used during inference
     uint32_t n_ctx_seq;       // context for a single sequence

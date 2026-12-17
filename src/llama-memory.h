@@ -40,10 +40,9 @@ struct llama_memory_bufs {
     // returns the buffer, for logging
     ggml_backend_buffer_t emplace(ggml_context_ptr ctx, ggml_backend_buffer_type_t buft, const char * name);
 
-    // a context for up to n tensors of layers the model doesn't hold (llama_model_params.layer_start, layer_end): shape
-    // only, never allocated; mark_phantoms flags them once they are made
+    // context for n tensors of layers that are not loaded, they are never allocated
     ggml_context * phantom_ctx(size_t n);
-    void mark_phantoms();
+    void phantom_mark();
 
     // the memory used by the tensors: the buffer sizes, or the simulated sizes if no_alloc is set
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
@@ -152,8 +151,7 @@ struct llama_memory_i {
     virtual void seq_add (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1, llama_pos shift) = 0;
     virtual void seq_div (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1, int d) = 0;
 
-    // tree passes (see llama_batch_ext_set_tree): get ready for them, false if this memory can't; and close the open one
-    // of seq_id, the rows in `rows` stay, the others go
+    // tree passes, see llama_batch_ext_set_tree(), tree_init() returns false if the memory does not support them
     virtual bool tree_init() { return false; }
     virtual bool seq_tree_keep(llama_seq_id /*seq_id*/, uint64_t /*rows*/) { return false; }
 

@@ -6711,6 +6711,69 @@ struct test_gdn_prologue : public test_case {
     }
 };
 
+// GGML_OP_GATED_DELTA_NET_TREE
+struct test_gated_delta_net_tree : public test_case {
+    const int64_t head_count; // k heads
+    const int64_t head_size;
+    const int64_t n_rows;
+    const int     v_repeat;
+    const bool    kda;
+    const bool    commit; // write the states back instead of the attention scores
+
+    const int64_t n_pend  = 6;
+    const int64_t n_cells = 3;
+
+    std::string vars() override {
+        return VARS_TO_STR6(head_count, head_size, n_rows, v_repeat, kda, commit);
+    }
+
+    test_gated_delta_net_tree(int64_t head_count, int64_t head_size, int64_t n_rows, int v_repeat, bool kda, bool commit)
+        : head_count(head_count), head_size(head_size), n_rows(n_rows), v_repeat(v_repeat), kda(kda), commit(commit) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t S  = head_size;
+        const int64_t H  = head_count * v_repeat;
+        const int64_t g0 = kda ? S : 1;
+
+        ggml_tensor * q     = commit ? nullptr : ggml_new_tensor_3d(ctx, GGML_TYPE_F32, S, head_count, n_rows);
+        ggml_tensor * state = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S, S, H, n_cells);
+        ggml_tensor * pk    = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S, head_count, n_pend, n_cells);
+        ggml_tensor * pv    = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S, H, n_pend, n_cells);
+        ggml_tensor * pgb   = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, g0, H, 2*n_pend, n_cells);
+        ggml_tensor * tree  = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_pend + 2, n_rows);
+        ggml_set_name(pk,   "pend_k");
+        ggml_set_name(pgb,  "pend_gb");
+        ggml_set_name(tree, "tree");
+
+        return ggml_gated_delta_net_tree(ctx, q, state, pk, pv, pgb, tree);
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::mt19937 rng(0x6d4e);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (ggml_is_view_op(t->op)) { continue; }
+            if (strcmp(t->name, "pend_k") == 0) {
+                init_tensor_uniform(t, -1.0f/sqrtf(head_size), 1.0f/sqrtf(head_size));
+            } else if (strcmp(t->name, "pend_gb") == 0) {
+                init_tensor_uniform(t, -1.0f, 0.0f);
+            } else if (strcmp(t->name, "tree") == 0) {
+                std::vector<int32_t> data(ggml_nelements(t));
+                for (int64_t i = 0; i < n_rows; ++i) {
+                    int32_t * row = data.data() + i*(n_pend + 2);
+                    row[0] = i % n_cells;
+                    // rows that write back need a cell of their own
+                    row[1] = commit && i >= n_cells ? 0 : std::uniform_int_distribution<int32_t>(0, n_pend)(rng);
+                    for (int64_t j = 0; j < n_pend; ++j) { row[2 + j] = j; }
+                    std::shuffle(row + 2, row + 2 + n_pend, rng);
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size() * sizeof(int32_t));
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 // GGML_OP_GATED_DELTA_NET + GGML_OP_CPY (recurrent cache fusion)
 struct test_gated_delta_net_cache_fusion : public test_case {
     const ggml_type type;
@@ -16763,6 +16826,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_moe_reduce(2048, 15, 40, false, true));
     test_cases.emplace_back(new test_moe_reduce(2048, 16, 32, false, true));
 
+    for (bool commit : { false, true }) {
+        test_cases.emplace_back(new test_gated_delta_net_tree( 4,  32, 1, 1, false, commit));
+        test_cases.emplace_back(new test_gated_delta_net_tree( 8,  64, 5, 2, false, commit));
+        test_cases.emplace_back(new test_gated_delta_net_tree(16, 128, 8, 3, false, commit));
+        test_cases.emplace_back(new test_gated_delta_net_tree( 4,  16, 7, 2, true,  commit));
+        test_cases.emplace_back(new test_gated_delta_net_tree( 8, 128, 4, 1, true,  commit));
+    }
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 32, 128, 1, 1));
     for (bool keep : { true, false }) {
         test_cases.emplace_back(new test_gated_delta_net_replay(4, 32,  4, 1, 1, false, 4, keep));

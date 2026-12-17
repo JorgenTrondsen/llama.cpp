@@ -99,8 +99,7 @@ llama_memory_recurrent::llama_memory_recurrent(
 
         LLAMA_LOG_DEBUG("%s, layer %3d: dev = %s\n", __func__, i, dev_name);
 
-        // a layer the model doesn't hold: shape only, never allocated (its ops are dropped from the graph)
-        ggml_context * ctx = model.holds_layer(i) ? ctx_for_buft(buft) : ctxs_bufs.phantom_ctx(6*hparams.n_layer_all);
+        ggml_context * ctx = model.has_layer(i) ? ctx_for_buft(buft) : ctxs_bufs.phantom_ctx(6*hparams.n_layer_all);
         if (!ctx) {
             throw std::runtime_error("failed to create ggml context for rs cache");
         }
@@ -149,7 +148,7 @@ llama_memory_recurrent::llama_memory_recurrent(
         }
     }
 
-    ctxs_bufs.mark_phantoms();
+    ctxs_bufs.phantom_mark();
 
     // allocate the tensors and initialize the buffers to avoid NaNs in the padding
     for (auto & [buft, ctx] : ctx_map) {
@@ -235,7 +234,7 @@ bool llama_memory_recurrent::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos
         if (tail_id >= 0) {
             auto & cell = cells[tail_id];
 
-            // tree passes roll back through seq_tree_keep only
+            // only seq_tree_keep() can roll back a tree pass
             if (rs_tree && 0 < p0 && p0 <= cell.pos) {
                 return false;
             }
@@ -296,6 +295,14 @@ bool llama_memory_recurrent::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos
                 cells[i].pos = -1;
                 cells[i].src = -1;
                 cells[i].tree = {};
+                // the graph does not clear the cells of tree rows
+                for (size_t il = 0; rs_tree && il < r_l.size(); ++il) {
+                    for (ggml_tensor * t : { r_l[il], s_l[il] }) {
+                        if (t && t->buffer) {
+                            ggml_backend_tensor_memset(t, 0, i*t->nb[1], t->nb[1]);
+                        }
+                    }
+                }
                 if (new_head == size) {
                     new_head = i;
                 }
@@ -364,7 +371,6 @@ void llama_memory_recurrent::seq_keep(llama_seq_id seq_id) {
             cells[i].pos = -1;
             cells[i].src = -1;
             cells[i].seq_id.clear();
-            cells[i].tree = {};
 
             if (new_head == size){
                 new_head = i;
@@ -382,8 +388,9 @@ void llama_memory_recurrent::seq_keep(llama_seq_id seq_id) {
 }
 
 bool llama_memory_recurrent::tree_init() {
-    // the PLE conv (qwen4exp) has a history of its own, which follows no tree
-    return rs_tree = rs_replay && hparams.ple_conv_state() == 0;
+    // not supported: the conv history of the per-layer embeddings
+    rs_tree = rs_replay && hparams.ple_conv_state() == 0;
+    return rs_tree;
 }
 
 bool llama_memory_recurrent::seq_tree_keep(llama_seq_id seq_id, uint64_t rows) {
@@ -392,18 +399,18 @@ bool llama_memory_recurrent::seq_tree_keep(llama_seq_id seq_id, uint64_t rows) {
         return rs_tree && rows == 0;
     }
     auto & cell = cells[cells[seq_id].tail];
-    // a path from row 0: each row the parent of the next
+    // the rows must be a path
     std::vector<int8_t> path;
-    for (int32_t r = 0; r < LLAMA_TREE_MAX; ++r) {
+    for (int32_t r = 0; r < LLAMA_MAX_TREE_ROWS; ++r) {
         if ((rows >> r) & 1) {
-            if (cell.tree.par[r] != (path.empty() ? -1 : path.back())) {
+            if (cell.tree.parent[r] != (path.empty() ? -1 : path.back())) {
                 return false;
             }
-            path.push_back((int8_t) r);
+            path.push_back(r);
         }
     }
     cell.tree.kept = path;
-    cell.tree.par.fill(-2);
+    cell.tree.parent.fill(-2);
     cell.pos = cell.tree.pos0 + (llama_pos) path.size() - 1;
     return true;
 }
@@ -522,7 +529,9 @@ llama_memory_context_ptr llama_memory_recurrent::init_batch(llama_batch_allocr &
         while (true) {
             llama_ubatch ubatch;
 
-            if (embd_all) {
+            if (rs_tree) {
+                ubatch = balloc.split_simple(n_ubatch, true); // tree rows
+            } else if (embd_all) {
                 // if all tokens are output, split by sequence
                 ubatch = balloc.split_seq(n_ubatch);
             } else {
@@ -591,7 +600,42 @@ bool llama_memory_recurrent::prepare(const std::vector<llama_ubatch> & ubatches)
     return success;
 }
 
+bool llama_memory_recurrent::find_slot_tree(const llama_ubatch & ubatch) {
+    for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+        const llama_seq_id seq_id = ubatch.seq_id[i][0];
+        const int32_t      row    = ubatch.tree ? ubatch.tree[2*i] : -1;
+        if (row < 0 || row > (int32_t) n_rs_seq || ubatch.n_seq_id[i] != 1 || (uint32_t) seq_id >= size) {
+            LLAMA_LOG_ERROR("%s: rs_tree needs tree rows of one sequence each, at most %u per pass\n", __func__, n_rs_seq + 1);
+            return false;
+        }
+        auto & cell = cells[seq_id];
+        if (cell.tail < 0) {
+            cell.tail = seq_id;
+            cell.seq_id.insert(seq_id);
+            used++;
+        }
+        auto & tree = cell.tree;
+        if (row == 0) {
+            tree.parent.fill(-2);
+            tree.pos0   = ubatch.pos[i];
+            tree.commit = std::move(tree.kept);
+            tree.kept.clear();
+        }
+        tree.parent[row] = ubatch.tree[2*i + 1];
+        cell.pos = std::max(cell.pos, ubatch.pos[i]);
+    }
+
+    // the graph does not depend on the cells, see llm_graph_input_rs::set_input_tree()
+    head = 0;
+    n    = 1;
+    rs_z = -1;
+    return true;
+}
+
 bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
+    if (rs_tree) {
+        return find_slot_tree(ubatch);
+    }
     const uint32_t n_seq_tokens = ubatch.n_seq_tokens;
     const uint32_t n_seqs       = ubatch.n_seqs;
 
@@ -695,7 +739,6 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
                 empty_cell.pos = orig_cell.pos;
                 empty_cell.src = orig_cell.src;
                 empty_cell.rs_pend = orig_cell.rs_pend;
-                empty_cell.tree = orig_cell.tree;
                 orig_cell.seq_id.erase(seq_id);
                 empty_cell.seq_id.insert(seq_id); // will be overwritten
                 GGML_ASSERT(!orig_cell.is_empty()); // has at least one remaining seq_id
@@ -728,7 +771,6 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
             std::swap(dst_cell.src, src_cell.src);
             std::swap(dst_cell.rs_max, src_cell.rs_max);
             std::swap(dst_cell.rs_pend, src_cell.rs_pend);
-            std::swap(dst_cell.tree, src_cell.tree);
             std::swap(dst_cell.seq_id, src_cell.seq_id);
             // the cell moved out only gets its final state copied, its rollback snapshots stay behind
             if (!rs_replay) {
@@ -754,7 +796,7 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
         const int32_t cell_id = s + min;
         auto & cell = cells[cell_id];
 
-        if (ubatch.n_pos == 1 && !rs_tree && cell.pos >= 0 && last_pos != cell.pos + (llama_pos) n_seq_tokens) {
+        if (ubatch.n_pos == 1 && cell.pos >= 0 && last_pos != cell.pos + (llama_pos) n_seq_tokens) {
             // What should happen when the pos backtracks or skips a value?
             // Clearing the state mid-batch would require special-casing which isn't done.
             LLAMA_LOG_WARN("%s: non-consecutive token position %d after %d for sequence %d with %u new tokens\n",
@@ -762,29 +804,7 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
         }
         cell.pos = last_pos;
         cell.rs_max = n_seq_tokens <= n_rs_seq + 1 ? n_seq_tokens - 1 : 0;
-        if (rs_tree) {
-            // [TAG_RECURRENT_TREE] commit what a closed pass kept, then hold this ubatch's tree rows pending (an
-            // ordinary ubatch commits all of its tokens); must match build_*_replay in delta-net-base.cpp
-            auto & tree = cell.tree;
-            tree.commit = cell.src >= 0 ? tree.kept : std::vector<int8_t>();
-            tree.kept.clear();
-            tree.row0   = -1;
-            cell.rs_max = 0;
-            const int32_t * tr = ubatch.tree ? ubatch.tree + 2*i : nullptr; // row, parent
-            if (tr && tr[0] >= 0) {
-                tree.row0 = tr[0];
-                if (tree.row0 == 0) {
-                    tree.par.fill(-2);
-                    tree.pos0 = ubatch.pos[i];
-                }
-                GGML_ASSERT(tree.row0 == 0 || tree.commit.empty());
-                for (uint32_t t = 0; t < n_seq_tokens; ++t) {
-                    GGML_ASSERT(tr[2*t] == tree.row0 + (int32_t) t && tr[2*t] <= (int32_t) n_rs_seq && "tree rows must be consecutive and fit the pending slots");
-                    tree.par[tr[2*t]] = (int8_t) tr[2*t + 1];
-                    cell.pos = std::max(cell.pos, ubatch.pos[i + t]);
-                }
-            }
-        } else if (rs_replay) {
+        if (rs_replay) {
             // replay what the last ubatch left pending, then keep this ubatch pending if it can be rolled back
             cell.rs_rep  = cell.src >= 0 ? cell.rs_pend : 0;
             cell.rs_pend = cell.rs_max > 0 ? n_seq_tokens : 0;
@@ -1584,7 +1604,7 @@ bool llama_memory_recurrent_context::get_rs_tree() const {
 }
 
 const llama_memory_recurrent::mem_cell & llama_memory_recurrent_context::get_cell(int i) const {
-    return mem->cells[i + mem->head];
+    return mem->cells[i];
 }
 
 int32_t llama_memory_recurrent_context::s_copy(int i) const {

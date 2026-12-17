@@ -52,8 +52,8 @@ public:
     bool seq_rm  (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1) override;
     void seq_cp  (llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) override;
     void seq_keep(llama_seq_id seq_id)                                                          override;
-    bool tree_init()                        override { return kv_mla->tree_init() && kv_lid->tree_init(); }
-    bool seq_tree_keep(llama_seq_id id, uint64_t rows) override { return kv_mla->seq_tree_keep(id, rows) && kv_lid->seq_tree_keep(id, rows); }
+    bool tree_init()                                       override { return kv_mla->tree_init() && kv_lid->tree_init(); }
+    bool seq_tree_keep(llama_seq_id seq_id, uint64_t rows) override { return kv_mla->seq_tree_keep(seq_id, rows) && kv_lid->seq_tree_keep(seq_id, rows); }
     void seq_add (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1, llama_pos shift) override;
     void seq_div (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1, int d) override;
 

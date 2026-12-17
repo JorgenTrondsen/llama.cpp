@@ -1055,11 +1055,13 @@ struct llama_model {
 
     bool has_tensor_overrides() const;
 
-    // the layers this model holds (llama_model_params.layer_start, layer_end): others are phantoms
-    int32_t layer_begin() const;
+    // the loaded layer range, see llama_model_params.layer_start
+    int32_t layer_start() const;
     int32_t layer_end()   const;
     bool    is_partial()  const;
-    bool    holds_layer(int32_t il) const;
+
+    bool has_layer (int32_t il)             const;
+    bool has_tensor(const LLM_TN_IMPL & tn) const;
 
     const struct ggml_tensor * get_tensor(const char * name) const;
 

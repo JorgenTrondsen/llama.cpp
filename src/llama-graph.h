@@ -359,17 +359,13 @@ public:
     ggml_tensor * rep_cols_r = nullptr;
     ggml_tensor * rep_cols_p = nullptr;
 
-    // rs_tree [TAG_RECURRENT_TREE]: a ubatch first commits the slots a closed tree pass kept. An ordinary ubatch then
-    // runs as a chain and commits all (rep_n and rep_pend: the replay); a tree ubatch (tree_ubatch) runs
-    // ggml_gated_delta_net_tree with tr_idx and stores its inputs in the slots tr_slots. Every token reads its own conv
-    // window through tr_conv, and the conv history is rewritten through tr_hist: columns of [history | new tokens]
-    bool          tree_mode   = false;
-    bool          tree_ubatch = false;
-    ggml_tensor * rep_pend = nullptr; // I32 [2*n_pend, n_seqs]: the committed slots in order, then each + n_pend (betas)
-    ggml_tensor * tr_idx   = nullptr; // I32 [n_pend + 1, n_seq_tokens + 1, n_seqs]
-    ggml_tensor * tr_slots = nullptr; // I32 [n_seq_tokens, n_seqs]
-    ggml_tensor * tr_conv  = nullptr; // I32 [(n_conv + 1)*n_seq_tokens, n_seqs]
-    ggml_tensor * tr_hist  = nullptr; // I32 [n_conv + n_pend, n_seqs]
+    // rs_tree [TAG_RECURRENT_TREE], n is the number of rows in the ubatch
+    // a conv history has the window of the cell (n_conv columns), then the pending slots, n_hist is the size of all histories of a cell
+    bool          tree_mode  = false;
+    int64_t       n_hist     = 0;
+    ggml_tensor * tree_rows  = nullptr; // I32 [n_pend + 2, 2*n], see ggml_gated_delta_net_tree: tokens to commit, then tokens to run
+    ggml_tensor * tree_slots = nullptr; // I32 [n, 3], pending slot of each row for k and v, for the gate, for beta
+    ggml_tensor * tree_conv  = nullptr; // I32 [n, 3*n_conv + 2], conv columns: commit from, commit to, slot of the row, window to read
 
     void set_input_rep(const llama_memory_recurrent_context * mctx, const llama_ubatch * ubatch);
     void set_input_tree(const llama_memory_recurrent_context * mctx, const llama_ubatch * ubatch);
@@ -949,13 +945,16 @@ struct llm_graph_params {
     // return true if the "other" params would result in a graph with the same topology as with the current params
     //   having the same topology allows us to reuse the graph in some cases
     bool allow_reuse(const llm_graph_params & other) const {
+        // the graph of tree rows does not depend on their sequences
+        const bool any_seqs = cparams.kv_unified && ubatch.tree && other.ubatch.tree && cparams.pooling_type == LLAMA_POOLING_TYPE_NONE;
+
         // first check the ubatch
         bool can_reuse_ubatch =
             ubatch.equal_seqs() == other.ubatch.equal_seqs() &&
             ubatch.n_tokens     == other.ubatch.n_tokens &&
             ubatch.n_seq_tokens == other.ubatch.n_seq_tokens &&
             ubatch.n_seqs       == other.ubatch.n_seqs &&
-            ubatch.n_seqs_unq   == other.ubatch.n_seqs_unq &&
+            (ubatch.n_seqs_unq  == other.ubatch.n_seqs_unq || any_seqs) &&
             ubatch.is_mixed()   == other.ubatch.is_mixed() &&
             (
                 (!ubatch.token && !other.ubatch.token) ||
@@ -967,7 +966,7 @@ struct llm_graph_params {
 
         // when we split the batch using "equal_seqs" we have to verify that the participating sequences are the same
         //   the reason is because the set of attention streams would be different for different sequences
-        if (can_reuse_ubatch && ubatch.equal_seqs()) {
+        if (can_reuse_ubatch && ubatch.equal_seqs() && !any_seqs) {
             if (!ubatch.data) {
                 // if the old ubatch does not own it's data, then we cannot guarantee that it is still alive, and
                 //   therefore we cannot perform the sequence id check. normally should never happen

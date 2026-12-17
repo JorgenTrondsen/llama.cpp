@@ -38,8 +38,6 @@
 
 #define LLAMA_TOKEN_NULL -1
 
-#define LLAMA_TREE_MAX 64 // rows of a tree pass (see llama_batch_ext_set_tree)
-
 #define LLAMA_FILE_MAGIC_GGLA 0x67676c61u // 'ggla'
 #define LLAMA_FILE_MAGIC_GGSN 0x6767736eu // 'ggsn'
 #define LLAMA_FILE_MAGIC_GGSQ 0x67677371u // 'ggsq'
@@ -368,10 +366,9 @@ extern "C" {
         bool no_alloc;        // only load metadata and simulate memory allocations
         bool load_mtp;        // whether to load MTP layers
 
-        // the layers this model holds, [layer_start, layer_end) (layer_end < 0: through the last; the last range also
-        // holds the MTP layers and the output). Other layers are phantoms: shape only, never loaded or allocated, and
-        // a context's graph drops every op that needs one; a range not starting at 0 takes llama_batch.embd as layer
-        // layer_start's input, one not ending at the last gives layer layer_end's input as its embeddings.
+        // [EXPERIMENTAL] load only the layers [layer_start, layer_end), layer_end < 0 for all up to the last
+        // the input embeddings are the input of layer_start, the output embeddings are the input of layer_end
+        // the range with the last layer also has the output and the MTP layers
         int32_t layer_start;
         int32_t layer_end;
     };
@@ -435,8 +432,8 @@ extern "C" {
         bool kv_unified;  // use a unified buffer across the input sequences when computing the attention
                           // try to disable when n_seq_max > 1 for improved performance when the sequences do not share a large prefix
                           // ref: https://github.com/ggml-org/llama.cpp/pull/14363
-        bool rs_tree;     // [EXPERIMENTAL] tree passes on a replaying model (delta-net; see llama_batch_ext_set_tree): the
-                          // rows of a pass stay pending in n_rs_seq + 1 slots, at least the pass's rows (CPU and CUDA only)
+        bool rs_tree;     // [EXPERIMENTAL] recurrent memory takes tree passes of up to n_rs_seq + 1 rows, and nothing else
+                          // needs kv_unified if n_seq_max > 1, see llama_batch_ext_set_tree()
 
         // [EXPERIMENTAL]
         // backend sampler chain configuration (make sure the caller keeps the sampler chains alive)
@@ -806,13 +803,6 @@ extern "C" {
                  llama_pos p0,
                  llama_pos p1);
 
-    // Close the open tree pass of seq_id (see llama_batch_ext_set_tree()): its rows in the bit set `rows` (a path from
-    // row 0) stay as ordinary tokens, the others go. With no open pass and rows 0: whether the memory takes tree passes
-    LLAMA_API bool llama_memory_seq_tree_keep(
-            llama_memory_t mem,
-              llama_seq_id seq_id,
-                  uint64_t rows);
-
     // Copy all tokens that belong to the specified sequence to another sequence
     // p0 < 0 : [0,  p1]
     // p1 < 0 : [p0, inf)
@@ -1122,17 +1112,6 @@ extern "C" {
                                 struct llama_batch_ext * batch,
                                                int32_t   idx,
                                        const llama_pos * pos);
-
-    // Tree passes (speculative decoding with a draft tree): the token at index idx is row `row` (< LLAMA_TREE_MAX) of
-    // its sequence's open tree pass, and attends to (and, in recurrent layers, continues from) only its ancestors in
-    // it: parent row `parent` (< row), its parent, ... (-1: the tokens before the pass). Row 0 opens a pass; rows come
-    // parents first, and a sequence's rows in one batch are consecutive. A row's position is the pass's first plus its
-    // depth. llama_memory_seq_tree_keep() closes the pass. Needs llama_context_params::rs_tree on recurrent models.
-    LLAMA_API bool llama_batch_ext_set_tree(
-                                struct llama_batch_ext * batch,
-                                               int32_t   idx,
-                                               int32_t   row,
-                                               int32_t   parent);
 
     // TODO: implement get_embeddings() and get_logits() for llama_batch_ext
 

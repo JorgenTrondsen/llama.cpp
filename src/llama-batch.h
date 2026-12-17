@@ -63,7 +63,7 @@ struct llama_ubatch {
     int32_t      *  span;       // [n_tokens], NULL if no entry has one, see llama_batch_ext_set_pool_span()
     int32_t      *  span_type;  // [n_tokens], NULL if no entry has a span
     int32_t      *  attn_scope; // [n_tokens], NULL if no entry has one, see llama_batch_ext_set_attn_scope()
-    int32_t      *  tree;       // [2*n_tokens], tree row then parent row, NULL if no entry has one, see llama_batch_ext_set_tree()
+    int32_t      *  tree;       // [2*n_tokens], row and parent, NULL if no entry has one, see llama_batch_ext_set_tree()
 
     struct data_t {
         std::vector<llama_token>    token;
@@ -211,7 +211,8 @@ public:
     void split_reset();
 
     // simple split, unknown number of sequence sets of unequal lengths
-    llama_ubatch split_simple(uint32_t n_ubatch);
+    // as_seq: the graph gets one sequence of n_tokens, for tree rows of any sequences
+    llama_ubatch split_simple(uint32_t n_ubatch, bool as_seq = false);
 
     // make ubatches of equal-length sequences sets
     // if sequential == true, the tokens in the ubatch will have increasing sequential sequence ids

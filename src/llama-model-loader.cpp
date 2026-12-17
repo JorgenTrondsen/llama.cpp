@@ -1523,27 +1523,12 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         return nullptr;
     }
 
-    if (is_phantom && is_phantom(tn)) {
-        if (!ctx_phantom) {
-            ggml_init_params params = { ggml_tensor_overhead()*(n_tensors + 1), NULL, /*.no_alloc =*/ true };
-            ctx_phantom.reset(ggml_init(params));
-        }
-        if (flags & TENSOR_DUPLICATED) {
-            if (ggml_tensor * t = ggml_get_tensor(ctx_phantom.get(), tn.str().c_str())) {
-                return t;
-            }
-        }
-        ggml_tensor * tensor = ggml_dup_tensor(ctx_phantom.get(), &t_meta);
-        ggml_set_name(tensor, ggml_get_name(&t_meta));
-        tensor->flags |= GGML_TENSOR_FLAG_PHANTOM;
-        if (!(flags & TENSOR_DUPLICATED)) {
-            n_created++;
-            size_data -= ggml_nbytes(&t_meta);
-        }
-        return tensor;
+    const bool phantom = flags & TENSOR_PHANTOM;
+    if (phantom && !ctx_phantom) {
+        ctx_phantom.reset(ggml_init({ ggml_tensor_overhead()*(n_tensors + 1), NULL, /*.no_alloc =*/ true }));
     }
 
-    ggml_context * ctx = ctx_for_buft(buft);
+    ggml_context * ctx = phantom ? ctx_phantom.get() : ctx_for_buft(buft);
 
     // if duplicated, check if the original tensor was allocated in the same buffer type context and avoid creating a new one
     if (flags & TENSOR_DUPLICATED) {
@@ -1557,6 +1542,11 @@ struct ggml_tensor * llama_model_loader::create_tensor(
 
     struct ggml_tensor * tensor = ggml_dup_tensor(ctx, &t_meta);
     ggml_set_name(tensor, ggml_get_name(&t_meta));
+
+    if (phantom) {
+        tensor->flags |= GGML_TENSOR_FLAG_PHANTOM;
+        size_data -= ggml_nbytes(&t_meta);
+    }
 
     if (duplicated) {
         size_data += ggml_nbytes(&t_meta);

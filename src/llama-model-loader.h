@@ -10,7 +10,6 @@
 #include "ggml-cpp.h"
 
 #include <cstddef>
-#include <functional>
 #include <cstring>
 #include <map>
 #include <set>
@@ -70,6 +69,7 @@ struct llama_model_loader {
     static const int TENSOR_ALLOW_RESHAPE   = 1 << 4;
     static const int TENSOR_READ_LAZY       = 1 << 5; // read rows on demand instead of loading whole tensor; requires mmap for now
     static const int TENSOR_NO_SCALE        = 1 << 6; // this weight takes no dequantization scale
+    static const int TENSOR_PHANTOM         = 1 << 7; // not part of the loaded layer range, has a shape but no data
 
     int n_kv      = 0;
     int n_tensors = 0;
@@ -164,9 +164,7 @@ struct llama_model_loader {
 
     std::map<ctx_key, ggml_context_ptr, ctx_key_comparator> ctx_map;
 
-    // tensors of layers the model doesn't hold (llama_model_params.layer_start, layer_end): created here, shape only,
-    // never allocated or loaded
-    std::function<bool(const LLM_TN_IMPL & tn)> is_phantom;
+    // tensors created with TENSOR_PHANTOM, never allocated
     ggml_context_ptr ctx_phantom;
 
     // buffer types of the matmul weights, their scales are placed with them

@@ -348,8 +348,8 @@ private:
     // maps from a sequence id to a stream id
     std::vector<uint32_t> seq_to_stream;
 
-    // per sequence, the ancestors of each row of its open tree pass, the row's own bit included
-    std::vector<std::array<uint64_t, LLAMA_TREE_MAX>> tree_anc;
+    // ancestors of each row in the open tree pass of each sequence, as a bit mask that includes the row
+    std::vector<std::array<uint64_t, LLAMA_MAX_TREE_ROWS>> tree_anc;
 
     // pending stream copies that will be applied during the next update
     stream_copy_info sc_info;

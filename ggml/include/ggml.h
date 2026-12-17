@@ -410,6 +410,7 @@ extern "C" {
         GGML_OP_RWKV_WKV7,
         GGML_OP_SOLVE_TRI,
         GGML_OP_GATED_DELTA_NET,
+        GGML_OP_GATED_DELTA_NET_TREE,
         GGML_OP_LIGHTNING_INDEXER,
         GGML_OP_DSV4_HC_COMB,
         GGML_OP_DSV4_HC_PRE,
@@ -499,7 +500,7 @@ extern "C" {
         GGML_TENSOR_FLAG_PARAM   =  4, // ...contains trainable parameters
         GGML_TENSOR_FLAG_LOSS    =  8, // ...defines loss for numerical optimization (multiple loss tensors add up)
         GGML_TENSOR_FLAG_COMPUTE = 16, // ...must be computed
-        GGML_TENSOR_FLAG_PHANTOM = 32, // ...has a shape only, never data: an op that uses it can't run
+        GGML_TENSOR_FLAG_PHANTOM = 32, // ...has a shape but no data, an op that uses it cannot run
     };
 
     enum ggml_tri_type {
@@ -2498,20 +2499,15 @@ extern "C" {
             struct ggml_tensor  * n_rep,
             bool                  keep);
 
-    // tree (CPU and CUDA only): the tokens of a seq are rows of a tree, each continuing from its own ancestors rather
-    // than from the token before it. pend_k, pend_v, pend_gb as above; tree: I32 [n_pend + 1, n_tokens + 1, n_seqs]:
-    //   column 0       : the pending tokens to commit first, in order: their count, then their slots
-    //   column 1 + t   : the ancestors of token t, root first: their count, then for each its slot (< n_pend) or
-    //                    n_pend + the index of an earlier token of this ubatch
-    // a token's output is that of the committed state, run through its ancestors and then itself; the state output is
-    // the committed state
+    // rows of token trees: each row starts from the state of a cell and runs some of the tokens pending in that cell
+    //   q       : [S_k, H_k, n_rows], gives the attention scores of each row after its tokens: [S_v, H_v, n_rows]
+    //             NULL: each row writes its state back to its cell instead, the result is a view of state
+    //   state   : [S_v, S_v, H_v, n_cells]
+    //   pend_k, pend_v, pend_gb : as above, with n_cells for n_seqs
+    //   tree    : I32 [n_pend + 2, n_rows], for each row: the cell, the number of tokens, the pending slots of the tokens in order
     GGML_API struct ggml_tensor * ggml_gated_delta_net_tree(
             struct ggml_context * ctx,
             struct ggml_tensor  * q,
-            struct ggml_tensor  * k,
-            struct ggml_tensor  * v,
-            struct ggml_tensor  * g,
-            struct ggml_tensor  * beta,
             struct ggml_tensor  * state,
             struct ggml_tensor  * pend_k,
             struct ggml_tensor  * pend_v,

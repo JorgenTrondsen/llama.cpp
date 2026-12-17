@@ -1471,7 +1471,7 @@ struct llama_model::impl {
     impl() = default;
     ~impl() = default;
 
-    // phantom tensors: layers the model doesn't hold (llama_model_params.layer_start, layer_end)
+    // tensors outside of the loaded layer range
     ggml_context_ptr ctx_phantom;
 
     uint64_t n_elements = 0;
@@ -1995,21 +1995,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         layers.resize(n_layer_all);
 
         if (is_partial()) {
-            const int32_t n_layer_main = (int32_t) hparams.n_layer();
-            const bool first = layer_begin() == 0, last = layer_end() == n_layer_main;
-            LLAMA_LOG_INFO("%s: holding layers [%d, %d) of %d%s\n", __func__, layer_begin(), layer_end(), n_layer_main,
-                    last ? " with the MTP layers and the output" : "");
-            ml.is_phantom = [this, first, last](const LLM_TN_IMPL & tn) {
-                if (tn.bid >= 0) {
-                    return !holds_layer(tn.bid);
-                }
-                switch (tn.tensor) {
-                    case LLM_TENSOR_TOKEN_EMBD:  return !first && !last;   // the last range drafts and may tie the output to it
-                    case LLM_TENSOR_OUTPUT:
-                    case LLM_TENSOR_OUTPUT_NORM: return !last;
-                    default:                     return false;
-                }
-            };
+            LLAMA_LOG_INFO("%s: loading only the layers [%d, %d)\n", __func__, layer_start(), layer_end());
         }
 
         // call the per-model loading function
@@ -2561,6 +2547,9 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
         // blocks that are not model layers (e.g. the blocks of a head) go with the output
         buft_list_layer = (size_t) tn.bid < pimpl->dev_layer.size() ? pimpl->dev_layer.at(tn.bid).buft_list : pimpl->dev_output.buft_list;
     }
+    if (!has_tensor(tn)) {
+        flags |= llama_model_loader::TENSOR_PHANTOM;
+    }
     ggml_tensor * t = ml.create_tensor(
         hparams, &pimpl->cpu_buft_list, pimpl->dev_input.buft_list, pimpl->dev_output.buft_list, buft_list_layer,
         tn, ne, flags);
@@ -2576,7 +2565,7 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
         return t;
     }
 
-    const int scale_flags = TENSOR_NOT_REQUIRED | (flags & (TENSOR_SKIP | TENSOR_DUPLICATED));
+    const int scale_flags = TENSOR_NOT_REQUIRED | (flags & (TENSOR_SKIP | TENSOR_DUPLICATED | llama_model_loader::TENSOR_PHANTOM));
     const std::pair<const char *, std::unordered_map<const ggml_tensor *, ggml_tensor *> *> scale_suffixes[] = {
         { "scale",       &w_scales.scale       },
         { "input_scale", &w_scales.input_scale },
@@ -2634,12 +2623,14 @@ size_t llama_model::size() const {
 }
 
 size_t llama_model::n_tensors() const {
-    size_t n = tensors_by_name.size();
-    // and the phantoms: a graph has every layer until it is cut
-    for (ggml_tensor * t = pimpl->ctx_phantom ? ggml_get_first_tensor(pimpl->ctx_phantom.get()) : nullptr; t; t = ggml_get_next_tensor(pimpl->ctx_phantom.get(), t)) {
-        n++;
+    size_t res = tensors_by_name.size();
+    // the graph is built with all layers, then cut
+    if (pimpl->ctx_phantom) {
+        for (ggml_tensor * t = ggml_get_first_tensor(pimpl->ctx_phantom.get()); t; t = ggml_get_next_tensor(pimpl->ctx_phantom.get(), t)) {
+            res++;
+        }
     }
-    return n;
+    return res;
 }
 
 size_t llama_model::n_devices() const {
@@ -2991,24 +2982,37 @@ bool llama_model::has_tensor_overrides() const {
     return pimpl->has_tensor_overrides;
 }
 
-int32_t llama_model::layer_begin() const {
+int32_t llama_model::layer_start() const {
     return params.layer_start;
 }
 
 int32_t llama_model::layer_end() const {
-    const int32_t n = (int32_t) hparams.n_layer();
-    return params.layer_end < 0 || params.layer_end > n ? n : params.layer_end;
+    const int32_t n_layer = hparams.n_layer();
+    return params.layer_end < 0 ? n_layer : std::min(params.layer_end, n_layer);
 }
 
 bool llama_model::is_partial() const {
-    return layer_begin() > 0 || layer_end() < (int32_t) hparams.n_layer();
+    return layer_start() > 0 || layer_end() < (int32_t) hparams.n_layer();
 }
 
-bool llama_model::holds_layer(int32_t il) const {
-    if (il >= (int32_t) hparams.n_layer()) {
-        return layer_end() == (int32_t) hparams.n_layer();     // MTP layers go with the last range
+bool llama_model::has_layer(int32_t il) const {
+    const int32_t n_layer = hparams.n_layer();
+    // the MTP layers come after the last layer
+    return il < n_layer ? il >= layer_start() && il < layer_end() : layer_end() == n_layer;
+}
+
+bool llama_model::has_tensor(const LLM_TN_IMPL & tn) const {
+    if (tn.bid >= 0) {
+        return has_layer(tn.bid);
     }
-    return il >= layer_begin() && il < layer_end();
+    const bool first = layer_start() == 0;
+    const bool last  = layer_end()   == (int32_t) hparams.n_layer();
+    switch (tn.tensor) {
+        case LLM_TENSOR_TOKEN_EMBD:  return first || last; // can also be the output, and the MTP layers use it
+        case LLM_TENSOR_OUTPUT:
+        case LLM_TENSOR_OUTPUT_NORM: return last;
+        default:                     return true;
+    }
 }
 
 const ggml_tensor * llama_model::get_tensor(const char * name) const {

@@ -443,7 +443,7 @@ bool llama_batch_allocr::init(
     //
 
     if (!tree.empty()) {
-        // tree rows (llama_batch_ext_set_tree): siblings share a position, a row's is its pass's first plus its depth
+        // the rows of a tree share positions
     } else if (n_pos_per_embd > 1) {
         // in a mixed batch, the first entry of each seq picks the rule
         std::vector<int8_t> seq_first_embd(n_seq_max, batch.token ? 0 : 1);
@@ -696,7 +696,7 @@ void llama_batch_allocr::split_reset() {
     used.resize(get_n_tokens(), false);
 }
 
-llama_ubatch llama_batch_allocr::split_simple(uint32_t n_ubatch) {
+llama_ubatch llama_batch_allocr::split_simple(uint32_t n_ubatch, bool as_seq) {
     // find the first unused token
     uint32_t cur_idx = 0;
     while (cur_idx < used.size() && used[cur_idx]) {
@@ -727,7 +727,7 @@ llama_ubatch llama_batch_allocr::split_simple(uint32_t n_ubatch) {
         }
     }
 
-    return ubatch_add(idxs, idxs.size(), false);
+    return ubatch_add(idxs, as_seq ? 1 : idxs.size(), as_seq);
 }
 
 llama_ubatch llama_batch_allocr::split_equal(uint32_t n_ubatch, bool sequential, uint32_t n_keep_tail) {
@@ -1544,7 +1544,7 @@ bool llama_batch_ext::set_attn_scope(int32_t idx, int32_t scope) {
 }
 
 bool llama_batch_ext::set_tree(int32_t idx, int32_t row, int32_t parent) {
-    if (idx < 0 || idx >= (int32_t) tokens.size() || row < 0 || row >= LLAMA_TREE_MAX || parent < -1 || parent >= row) {
+    if (idx < 0 || idx >= (int32_t) tokens.size() || row < 0 || row >= LLAMA_MAX_TREE_ROWS || parent < -1 || parent >= row) {
         return false;
     }
     tokens[idx].tree_row = row;
