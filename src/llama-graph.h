@@ -990,7 +990,7 @@ struct llm_graph_params {
             return false;
         }
 
-        if (samplers.size() > 0) {
+        if (samplers.size() > 0 && samplers.count(-1) == 0) {
             if (!ubatch.data || !other.ubatch.data) {
                 return false;
             }

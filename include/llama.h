@@ -1480,6 +1480,7 @@ extern "C" {
     // [EXPERIMENTAL]
     // attach a sampler to the context
     // note: prefer initializing the context with llama_context_params.samplers when possible
+    // seq_id -1: one sampler for all sequences, its backend_apply gets logits [n_vocab, n_rows] and returns at most 64 values per row
     LLAMA_API bool llama_set_sampler(struct llama_context * ctx, llama_seq_id seq_id, struct llama_sampler * smpl);
 
     // mirror of llama_sampler_i:

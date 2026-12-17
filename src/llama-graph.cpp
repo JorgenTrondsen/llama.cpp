@@ -4902,6 +4902,28 @@ void llm_graph_context::build_sampling() const {
     // res->t_logits will contain logits for all tokens that want the logits calculated (logits=1 or output=1)
     GGML_ASSERT(res->t_logits != nullptr && "missing t_logits tensor");
 
+    // one sampler for all sequences, each result has all rows
+    const auto it_all = samplers.find(-1);
+    if (it_all != samplers.end()) {
+        llama_sampler * sampler = it_all->second;
+        llama_sampler_data data = { res->t_logits, nullptr, nullptr, nullptr };
+        sampler->iface->backend_apply(sampler, ctx0, gf, &data);
+
+        const auto add_result = [&](ggml_tensor * t, std::vector<ggml_tensor *> & dst) {
+            dst.clear();
+            if (t) {
+                dst.push_back(t);
+                res->t_sampling_all.push_back(t);
+                ggml_build_forward_expand(gf, t);
+            }
+        };
+        add_result(data.sampled,    res->t_sampled);
+        add_result(data.probs,      res->t_sampled_probs);
+        add_result(data.logits,     res->t_sampled_logits);
+        add_result(data.candidates, res->t_candidates);
+        return;
+    }
+
     // the padding row gives the chains without a row of the ubatch a valid input, even with no output at all
     ggml_tensor * logits_t = ggml_pad(ctx0, res->t_logits, 0, 1, 0, 0);
 

@@ -1326,7 +1326,7 @@ float * llama_context::get_sampled_probs_ith(int32_t idx) {
         if ((size_t) row >= sampling.probs_count.size() || sampling.probs_count[row] == 0) {
             return nullptr;
         }
-        return sampling.probs.data + row*model.vocab.n_tokens();
+        return sampling.probs.data + row*sampling.n_row;
     } catch (const std::exception & err) {
         LLAMA_LOG_ERROR("%s: invalid backend sampled probs id %d, reason: %s\n", __func__, idx, err.what());
         return nullptr;
@@ -1345,7 +1345,7 @@ float * llama_context::get_sampled_logits_ith(int32_t idx) {
         if ((size_t) row >= sampling.logits_count.size() || sampling.logits_count[row] == 0) {
             return nullptr;
         }
-        return sampling.logits.data + row*model.vocab.n_tokens();
+        return sampling.logits.data + row*sampling.n_row;
     } catch (const std::exception & err) {
         LLAMA_LOG_ERROR("%s: invalid backend sampled logits id %d, reason: %s\n", __func__, idx, err.what());
         return nullptr;
@@ -1360,7 +1360,7 @@ const llama_token * llama_context::get_sampled_candidates_ith(int32_t idx) {
         if (sampling.candidates.has_data() &&
             (size_t) row < sampling.candidates_count.size() &&
             sampling.candidates_count[row] > 0) {
-            return sampling.candidates.data + row*model.vocab.n_tokens();
+            return sampling.candidates.data + row*sampling.n_row;
         }
     } catch (const std::exception & err) {
         // fallback to full vocab list
@@ -2248,21 +2248,22 @@ static void copy_tensor_async_rows(
     size_t stride,
     uint32_t row_offset,
     ggml_backend_sched_t sched,
-    std::vector<uint32_t> * counts = nullptr) {
+    std::vector<uint32_t> * counts = nullptr,
+    uint32_t n_rows = 1) { // output rows in each tensor
     if (!dst.has_data()) {
         return;
     }
 
     for (size_t i = 0; i < tensors.size(); ++i) {
         auto * tensor = tensors[i];
-        if (tensor == nullptr) {
+        if (tensor == nullptr || ggml_is_empty(tensor)) {
             continue;
         }
 
         const uint32_t row = row_offset + i;
         const size_t n_elements = ggml_nelements(tensor);
         GGML_ASSERT(ggml_is_contiguous(tensor) && "sampling tensor must be contiguous for async copy");
-        GGML_ASSERT(n_elements <= stride);
+        GGML_ASSERT(n_elements <= stride*n_rows);
         GGML_ASSERT((size_t) row * stride + n_elements <= dst.size);
 
         ggml_backend_t backend = ggml_backend_sched_get_tensor_backend(sched, tensor);
@@ -2270,13 +2271,16 @@ static void copy_tensor_async_rows(
         ggml_backend_tensor_get_async(backend, tensor, row_ptr, 0, ggml_nbytes(tensor));
 
         if (counts) {
-            GGML_ASSERT(row < counts->size());
-            (*counts)[row] = n_elements;
+            GGML_ASSERT(row + n_rows <= counts->size());
+            std::fill_n(counts->begin() + row, n_rows, n_elements/n_rows);
         }
     }
 }
 
 static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_seq_id, llama_sampler *> & samplers) {
+    if (samplers.count(-1) != 0) {
+        return false;
+    }
     for (uint32_t i = 0; i < ubatch.n_tokens; i++) {
         if (!ubatch.output[i]) {
             continue;
@@ -2699,13 +2703,19 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         }
 
         if (has_samplers) {
-            const auto stride = n_vocab;
+            // a sampler for all sequences returns all rows in one tensor
+            const bool     all    = sampling.samplers.count(-1) != 0;
+            const uint32_t n_rows = all ? n_outputs : 1;
+            if (all && !res->t_candidates.empty()) {
+                sampling.n_row = res->t_candidates[0]->ne[0];
+            }
+            const auto stride = sampling.n_row;
 
             // async copy the sampling data from the backend to the host
-            copy_tensor_async_rows(res->t_sampled,        sampling.sampled,    1,      n_outputs_prev, sched.get());
-            copy_tensor_async_rows(res->t_sampled_logits, sampling.logits,     stride, n_outputs_prev, sched.get(), &sampling.logits_count);
-            copy_tensor_async_rows(res->t_sampled_probs,  sampling.probs,      stride, n_outputs_prev, sched.get(), &sampling.probs_count);
-            copy_tensor_async_rows(res->t_candidates,     sampling.candidates, stride, n_outputs_prev, sched.get(), &sampling.candidates_count);
+            copy_tensor_async_rows(res->t_sampled,        sampling.sampled,    1,      n_outputs_prev, sched.get(), nullptr, n_rows);
+            copy_tensor_async_rows(res->t_sampled_logits, sampling.logits,     stride, n_outputs_prev, sched.get(), &sampling.logits_count, n_rows);
+            copy_tensor_async_rows(res->t_sampled_probs,  sampling.probs,      stride, n_outputs_prev, sched.get(), &sampling.probs_count, n_rows);
+            copy_tensor_async_rows(res->t_candidates,     sampling.candidates, stride, n_outputs_prev, sched.get(), &sampling.candidates_count, n_rows);
         }
 
         n_outputs_prev += n_outputs;
@@ -2840,8 +2850,9 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
     // Allocate backend sampling output buffers if there are backend samplers configured.
     const bool has_sampling = !sampling.samplers.empty();
     if (has_sampling) {
-        backend_float_count = 2 * n_vocab * n_outputs_max;      // logits + probs
-        backend_token_count = (1 + n_vocab) * n_outputs_max;    // sampled + candidates
+        sampling.n_row = sampling.samplers.count(-1) ? 64 : n_vocab; // see llama_set_sampler()
+        backend_float_count = 2 * sampling.n_row * n_outputs_max;      // logits + probs
+        backend_token_count = (1 + sampling.n_row) * n_outputs_max;    // sampled + candidates
     }
 
     if (output_ids.empty()) {
@@ -2913,16 +2924,16 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
     }
 
     if (has_sampling) {
-        sampling.logits = {(float *) (base + offset), (size_t)(n_vocab*n_outputs_max)};
+        sampling.logits = {(float *) (base + offset), sampling.n_row*n_outputs_max};
         offset += sampling.logits.size * sizeof(float);
 
-        sampling.probs = {(float *) (base + offset), (size_t)(n_vocab*n_outputs_max)};
+        sampling.probs = {(float *) (base + offset), sampling.n_row*n_outputs_max};
         offset += sampling.probs.size * sizeof(float);
 
         sampling.sampled = {(llama_token *) (base + offset), (size_t)n_outputs_max};
         offset += sampling.sampled.size * sizeof(llama_token);
 
-        sampling.candidates = {(llama_token *) (base + offset), (size_t)(n_vocab*n_outputs_max)};
+        sampling.candidates = {(llama_token *) (base + offset), sampling.n_row*n_outputs_max};
         offset += sampling.candidates.size * sizeof(llama_token);
 
         // The count vectors keep track of the actual number of logits/probs/candidates
@@ -3030,16 +3041,16 @@ void llama_context::output_reorder() {
             assert(sampling.probs_count.size() > 0);
             assert(sampling.candidates_count.size() > 0);
 
-            for (uint64_t k = 0; k < n_vocab; ++k) {
-                std::swap(sampling.logits.data[i0*n_vocab + k], sampling.logits.data[i1*n_vocab + k]);
+            for (uint64_t k = 0; k < sampling.n_row; ++k) {
+                std::swap(sampling.logits.data[i0*sampling.n_row + k], sampling.logits.data[i1*sampling.n_row + k]);
             }
 
-            for (uint64_t k = 0; k < n_vocab; ++k) {
-                std::swap(sampling.probs.data[i0*n_vocab + k], sampling.probs.data[i1*n_vocab + k]);
+            for (uint64_t k = 0; k < sampling.n_row; ++k) {
+                std::swap(sampling.probs.data[i0*sampling.n_row + k], sampling.probs.data[i1*sampling.n_row + k]);
             }
 
-            for (uint64_t k = 0; k < n_vocab; ++k) {
-                std::swap(sampling.candidates.data[i0*n_vocab + k], sampling.candidates.data[i1*n_vocab + k]);
+            for (uint64_t k = 0; k < sampling.n_row; ++k) {
+                std::swap(sampling.candidates.data[i0*sampling.n_row + k], sampling.candidates.data[i1*sampling.n_row + k]);
             }
 
             std::swap(sampling.sampled.data[i0],     sampling.sampled.data[i1]);
