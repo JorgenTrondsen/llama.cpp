@@ -626,16 +626,20 @@ bool llama_kv_cache::seq_tree_keep(llama_seq_id seq_id, uint64_t rows) {
     auto & cells = v_cells[seq_to_stream[seq_id]];
     auto & head  = v_heads[seq_to_stream[seq_id]];
 
+    // the rows of the open pass are at the last positions of the sequence
+    std::vector<uint32_t> idxs;
+    const auto & seq_pos = cells.seq_pos_get(seq_id);
+    for (auto it = seq_pos.rbegin(); it != seq_pos.rend() && cells.ext_get(it->second).tree_row >= 0; ++it) {
+        idxs.push_back(it->second);
+    }
+
     uint32_t new_head = cells.size();
 
-    for (uint32_t i = 0; i < cells.size(); ++i) {
-        if (cells.is_empty(i) || cells.ext_get(i).tree_row < 0 || !cells.seq_has(i, seq_id)) {
-            continue;
-        }
+    for (const uint32_t i : idxs) {
         if ((rows >> cells.ext_get(i).tree_row) & 1) {
             cells.tree_row_set(i, -1);
-        } else if (cells.seq_rm(i, seq_id) && new_head == cells.size()) {
-            new_head = i;
+        } else if (cells.seq_rm(i, seq_id)) {
+            new_head = std::min(new_head, i);
         }
     }
 
@@ -1806,6 +1810,11 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
 
         const int32_t * rows = rows_all ? rows_all + s*n_kv : nullptr;
 
+        // tree rows can be of many sequences, most cells are masked
+        if (ubatch->tree) {
+            std::fill(data + s*n_tps*n_kv, data + (s + 1)*n_tps*n_kv, mask_drop);
+        }
+
         for (uint32_t ii = 0; ii < n_tps; ++ii) {
             const uint32_t i = s*n_tps + ii;
 
@@ -1831,9 +1840,13 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
             // keep track of those cells and shortcut the loop to save time
             // note: this optimization is not compatible with Alibi position encoding
             // ref:  https://github.com/ggml-org/llama.cpp/pull/18842
-            bool prev = false;
+            bool prev = ubatch->tree != nullptr;
 
             auto & idxs = seq_idxs[seq_id];
+
+            if (ubatch->tree && idxs.empty()) {
+                cells.get_seq_idxs(seq_id, rows, n_kv, idxs);
+            }
 
             // rows of the open tree pass that the token sees
             const int32_t  tree_row = ubatch->tree ? ubatch->tree[2*i] : -1;
@@ -1861,14 +1874,12 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
                 uint32_t c = jj;
 
                 // we have an exiting mask for this sequence -> update just seq_idxs
-                if (!alibi) {
-                    if (prev) {
-                        if (jj >= idxs.size()) {
-                            break;
-                        }
-
-                        c = idxs[jj];
+                if (prev) {
+                    if (jj >= idxs.size()) {
+                        break;
                     }
+
+                    c = idxs[jj];
                 }
 
                 // cell of the column, negative for padding

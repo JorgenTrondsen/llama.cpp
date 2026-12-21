@@ -494,6 +494,26 @@ public:
         }
     }
 
+    // get the indices of the cells of a list that contain seq_id
+    // the list is padded with -1, nullptr for all cells
+    void get_seq_idxs(llama_seq_id seq_id, const int32_t * list, uint32_t n, std::vector<uint32_t> & idxs) const {
+        const auto & bits = seq_bits[seq_id];
+
+        idxs.resize(n);
+
+        uint32_t n_idxs = 0;
+        for (uint32_t c = 0; c < n; ++c) {
+            const uint32_t i = list ? list[c] : c;
+            if (i/64 >= bits.size()) {
+                break;
+            }
+            idxs[n_idxs] = c;
+            n_idxs += (bits[i/64] >> (i%64)) & 1;
+        }
+
+        idxs.resize(n_idxs);
+    }
+
     // the minimum position of sequence seq_id currently present in any of the cells
     // return -1 if the sequence is not present
     llama_pos seq_pos_min(llama_seq_id seq_id) const {
