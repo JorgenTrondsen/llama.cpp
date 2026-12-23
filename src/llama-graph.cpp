@@ -1862,7 +1862,7 @@ void llm_graph_result::sizes_save() {
             sizes.clear();
         }
     }
-    if (sizes.size() == 64) {
+    if (sizes.size() == n_sizes_max) {
         sizes.erase(sizes.begin());
     }
     sizes.push_back(std::move(cur));

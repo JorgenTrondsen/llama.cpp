@@ -1132,6 +1132,8 @@ private:
     };
     std::vector<graph_sizes> sizes;
 
+    static constexpr size_t n_sizes_max = 64;
+
     // env: LLAMA_GRAPH_RESULT_DEBUG
     int debug = 0;
 };

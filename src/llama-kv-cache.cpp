@@ -1378,9 +1378,13 @@ uint32_t llama_kv_cache::get_n_kv(const slot_info & sinfo) const {
 }
 
 uint32_t llama_kv_cache::get_n_kv_slices(const llama_ubatch & ubatch) {
-    // tree rows: one slice, to reuse the graph for rows of any sequences
-    if (ubatch.n_seqs_unq == 1 || ubatch.tree) {
+    if (ubatch.n_seqs_unq == 1) {
         return 1;
+    }
+
+    // tree rows: a slice for each row
+    if (ubatch.tree) {
+        return ubatch.n_tokens;
     }
 
     // each sequence set of an equal split is a single sequence
@@ -1810,11 +1814,6 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
 
         const int32_t * rows = rows_all ? rows_all + s*n_kv : nullptr;
 
-        // tree rows can be of many sequences, most cells are masked
-        if (ubatch->tree) {
-            std::fill(data + s*n_tps*n_kv, data + (s + 1)*n_tps*n_kv, mask_drop);
-        }
-
         for (uint32_t ii = 0; ii < n_tps; ++ii) {
             const uint32_t i = s*n_tps + ii;
 
@@ -1840,13 +1839,9 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
             // keep track of those cells and shortcut the loop to save time
             // note: this optimization is not compatible with Alibi position encoding
             // ref:  https://github.com/ggml-org/llama.cpp/pull/18842
-            bool prev = ubatch->tree != nullptr;
+            bool prev = false;
 
             auto & idxs = seq_idxs[seq_id];
-
-            if (ubatch->tree && idxs.empty()) {
-                cells.get_seq_idxs(seq_id, rows, n_kv, idxs);
-            }
 
             // rows of the open tree pass that the token sees
             const int32_t  tree_row = ubatch->tree ? ubatch->tree[2*i] : -1;
@@ -1874,12 +1869,14 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
                 uint32_t c = jj;
 
                 // we have an exiting mask for this sequence -> update just seq_idxs
-                if (prev) {
-                    if (jj >= idxs.size()) {
-                        break;
-                    }
+                if (!alibi) {
+                    if (prev) {
+                        if (jj >= idxs.size()) {
+                            break;
+                        }
 
-                    c = idxs[jj];
+                        c = idxs[jj];
+                    }
                 }
 
                 // cell of the column, negative for padding

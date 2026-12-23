@@ -2853,7 +2853,7 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
     // Allocate backend sampling output buffers if there are backend samplers configured.
     const bool has_sampling = !sampling.samplers.empty();
     if (has_sampling) {
-        sampling.n_row = sampling.samplers.count(-1) ? 64 : n_vocab; // see llama_set_sampler()
+        sampling.n_row = sampling.samplers.count(-1) ? LLAMA_MAX_SAMPLED : n_vocab;
         backend_float_count = 2 * sampling.n_row * n_outputs_max;      // logits + probs
         backend_token_count = (1 + sampling.n_row) * n_outputs_max;    // sampled + candidates
     }
