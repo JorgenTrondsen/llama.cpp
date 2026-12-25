@@ -30,6 +30,9 @@ static uint32_t dsv4_comp_size(uint32_t kv_size, uint32_t ratio) {
 }
 
 static void dsv4_clear_tensor_stream(ggml_tensor * tensor, uint32_t stream) {
+    if (!tensor->buffer) {
+        return; // the layer is not loaded
+    }
     GGML_ASSERT(ggml_is_contiguous(tensor));
     GGML_ASSERT(tensor->ne[3] == 1);
     GGML_ASSERT(stream < (uint32_t) tensor->ne[2]);
@@ -982,7 +985,7 @@ llama_dsv4_comp_state::llama_dsv4_comp_state(
 
         LLAMA_LOG_DEBUG("%s: layer %3d: dev = %s\n", __func__, il, dev_name);
 
-        ggml_context * ctx = ctx_for_buft(buft);
+        ggml_context * ctx = model.has_layer(il) ? ctx_for_buft(buft) : ctxs_bufs.phantom_ctx(2*(1 + n_stream)*hparams.n_layer());
         if (!ctx) {
             throw std::runtime_error("failed to create ggml context for DSV4 compressor state");
         }
@@ -1006,6 +1009,8 @@ llama_dsv4_comp_state::llama_dsv4_comp_state(
 
         layers.push_back({ il, kv, score, std::move(kv_stream), std::move(score_stream) });
     }
+
+    ctxs_bufs.phantom_mark();
 
     for (auto & [buft, ctx] : ctx_map) {
         ggml_backend_buffer_t buf = ctxs_bufs.emplace(std::move(ctx), buft, "DSV4 compressor state");

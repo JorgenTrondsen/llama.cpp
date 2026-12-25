@@ -1836,6 +1836,16 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
     // per-arch hparams
     load_arch_hparams(ml);
 
+    // a range of layers passes on all streams of hyper-connections
+    if (hparams.dsv4_hc_mult > 0) {
+        if (layer_start() > 0) {
+            hparams.n_embd_inp_impl = hparams.dsv4_hc_mult*hparams.n_embd;
+        }
+        if (layer_end() < (int32_t) hparams.n_layer()) {
+            hparams.n_embd_out_impl = hparams.dsv4_hc_mult*hparams.n_embd;
+        }
+    }
+
     pimpl->n_bytes = ml.n_bytes;
 
     pimpl->desc_str = arch_name() + " " + type_name() + " " + ml.ftype_name();
@@ -2237,7 +2247,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         }
     }
 
-    if (per_layer_tok_embd_s) {
+    if (per_layer_tok_embd_s && per_layer_tok_embd_s->buffer) {
         ggml_backend_tensor_get(per_layer_tok_embd_s, &per_layer_tok_embd_scale, 0, sizeof(per_layer_tok_embd_scale));
     }
 
@@ -3058,9 +3068,15 @@ bool llama_model::has_tensor(const LLM_TN_IMPL & tn) const {
     const bool last  = layer_end()   == (int32_t) hparams.n_layer();
     switch (tn.tensor) {
         case LLM_TENSOR_TOKEN_EMBD:  return first || last; // can also be the output, and the MTP layers use it
-        case LLM_TENSOR_OUTPUT:
-        case LLM_TENSOR_OUTPUT_NORM: return last;
-        default:                     return true;
+        case LLM_TENSOR_PER_LAYER_TOKEN_EMBD:
+            for (int32_t il = layer_start(); il < layer_end(); ++il) {
+                if (hparams.is_ple(il)) {
+                    return true;
+                }
+            }
+            return hparams.is_ple_impl.none(); // read by all layers
+        default:
+            return last || llm_tensor_info_for(tn.tensor).layer != LLM_TENSOR_LAYER_OUTPUT;
     }
 }
 

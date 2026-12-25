@@ -2203,7 +2203,8 @@ static void llama_graph_cut(llm_graph_result * res, ggml_cgraph * gf, const llam
 
     const auto get_layer_inp = [&](int32_t il) {
         ggml_tensor * t = res->get_layer_inp(il);
-        return t ? t : ggml_graph_get_tensor(gf, format("l_out-%d", il - 1).c_str());
+        t = t ? t : ggml_graph_get_tensor(gf, format("l_out-%d", il - 1).c_str());
+        return t ? t : ggml_graph_get_tensor(gf, format("l_last-%d", il - 1).c_str());
     };
     ggml_tensor * inp  = first ? nullptr : get_layer_inp(model.layer_start());
     ggml_tensor * out  = last  ? res->t_logits : get_layer_inp(model.layer_end());
@@ -2222,7 +2223,13 @@ static void llama_graph_cut(llm_graph_result * res, ggml_cgraph * gf, const llam
         removed.insert(res->t_inp_embd);
     }
 
-    bool ok = out && (first || (inp && embd && ggml_are_same_shape(inp, embd)));
+    // the streams of hyper-connections are one row in the embeddings
+    bool ok = out && (first || (inp && embd && ggml_nelements(inp) == ggml_nelements(embd)));
+    ggml_tensor * embd_inp = embd;
+    if (ok && !first && !ggml_are_same_shape(inp, embd)) {
+        embd_inp = ggml_reshape(res->get_ctx(), embd, inp);
+        nodes.push_back(embd_inp);
+    }
     for (int i = 0; ok && i < ggml_graph_n_nodes(gf); ++i) {
         ggml_tensor * node = ggml_graph_node(gf, i);
         bool keep = true;
@@ -2232,7 +2239,7 @@ static void llama_graph_cut(llm_graph_result * res, ggml_cgraph * gf, const llam
                 continue;
             }
             if (src == inp) {
-                src = embd;
+                src = j < GGML_MAX_SRC ? embd_inp : embd; // a view source is never a view
                 continue;
             }
             if ((src->flags & GGML_TENSOR_FLAG_PHANTOM) || removed.count(src)) {
@@ -2251,7 +2258,8 @@ static void llama_graph_cut(llm_graph_result * res, ggml_cgraph * gf, const llam
         }
     }
     if (!ok || removed.count(out)) {
-        throw std::runtime_error("the layers of this model share more than one hidden state, cannot load a range of them");
+        throw std::runtime_error(format("cannot load only the layers [%d, %d): some read the token ids, or more of the other layers than the last hidden state",
+                model.layer_start(), model.layer_end()));
     }
 
     ggml_graph_clear(gf);
