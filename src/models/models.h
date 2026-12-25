@@ -112,6 +112,7 @@ struct llm_build_delta_net_base : public llm_graph_context {
             llm_graph_input_rs * inp,
             ggml_tensor *        conv_states_all,
             ggml_tensor *        x,
+            int64_t              n_conv,
             int64_t              channels,
             int                  il,
             int64_t              blk);

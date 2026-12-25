@@ -677,8 +677,10 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     auto * inp_hyb = build_inp_mem_hybrid();
     const auto * mctx_hyb = static_cast<const llama_memory_hybrid_idx_context *>(inp_hyb->mctx);
 
-    // the draft memory has no recurrent layer, but its input still has to be allocated
-    ggml_build_forward_expand(gf, inp_hyb->get_recr()->s_copy);
+    // the draft memory has no recurrent layer, but its input still has to be allocated (rs_tree has none)
+    if (inp_hyb->get_recr()->s_copy) {
+        ggml_build_forward_expand(gf, inp_hyb->get_recr()->s_copy);
+    }
 
     llm_graph_input_kpool * inp_kpool = nullptr;
     if (mctx_hyb->get_idx() && hparams.indexer_kpool > 0) {
@@ -888,7 +890,7 @@ public:
         if (!cparams.flash_attn || !cparams.fused_kv_rows || !cparams.fused_top_k_mask) {
             return 0;
         }
-        return ubatch.n_tokens <= 8*ubatch.n_seqs_unq && ubatch.n_tokens <= 64 ? 1 : 8;
+        return (ubatch.tree || ubatch.n_tokens <= 8*ubatch.n_seqs_unq) && ubatch.n_tokens <= 64 ? 1 : 8;
     }
 
     ggml_tensor * k_idxs        = nullptr; // I64 [n_tokens]
@@ -1837,13 +1839,17 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
 
     // the conv history is per sequence, so the input carries the sequence axis too
     // without memory, the ubatch is one sequence
-    const int64_t n_seqs       = inp ? ubatch.n_seqs : 1;
-    const int64_t n_seq_tokens = inp ? ubatch.n_seq_tokens : ubatch.n_tokens;
+    int64_t n_seqs       = inp ? ubatch.n_seqs : 1;
+    int64_t n_seq_tokens = inp ? ubatch.n_seq_tokens : ubatch.n_tokens;
 
     // [hist + n_seq_tokens, hc_dim, n_seqs], tokens on ne[0]
     ggml_tensor * padded = build_conv_state_at(inp, inp ? inp->mctx->get_p_l(il) : nullptr,
             ggml_reshape_3d(ctx0, normalized, hc_dim, n_seq_tokens, n_seqs),
             hist, hc_dim, il);
+
+    // tree rows are sequences of one token here
+    n_seqs       = padded->ne[2];
+    n_seq_tokens = padded->ne[0] - hist;
 
     ggml_tensor * w = model.layers[il].ple_conv1d;
 

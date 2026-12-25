@@ -2030,12 +2030,8 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
 
                 p0 = cells.pos_get(j);
 
-                if (cells.ext_get(j).tree_row >= 0) {
-                    if (((tree_anc >> cells.ext_get(j).tree_row) & 1) == 0) {
-                        goto skip;
-                    }
-                    data[idst + c] = alibi ? llama_cast<T>(static_cast<float>(-std::abs(p0 - p1))) : mask_keep;
-                    continue;
+                if (cells.ext_get(j).tree_row >= 0 && ((tree_anc >> cells.ext_get(j).tree_row) & 1) == 0) {
+                    goto skip;
                 }
 
                 if (!alibi) {
@@ -2365,6 +2361,21 @@ void llama_kv_cache::set_input_relative_pos(ggml_tensor * dst, const llama_ubatc
     ggml_backend_tensor_set(dst, data.data(), 0, ggml_nbytes(dst));
 }
 
+bool llama_kv_cache::tree_row_sees(llama_seq_id seq_id, int32_t row, uint32_t cell) const {
+    const int32_t tree_row = get_cells(seq_id).ext_get(cell).tree_row;
+    return tree_row < 0 || ((tree_anc[seq_id][row] >> tree_row) & 1);
+}
+
+int32_t llama_kv_cache::tree_row_cell(llama_seq_id seq_id, int32_t row, llama_pos pos) const {
+    const auto & seq_pos = get_cells(seq_id).seq_pos_get(seq_id);
+    for (auto it = seq_pos.lower_bound({ pos, 0 }); it != seq_pos.end() && it->first == pos; ++it) {
+        if (tree_row_sees(seq_id, row, it->second)) {
+            return (int32_t) it->second;
+        }
+    }
+    return -1;
+}
+
 void llama_kv_cache::get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const {
     const uint32_t n_tokens = ubatch.n_tokens;
 
@@ -2419,7 +2430,10 @@ void llama_kv_cache::get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, st
                 continue;
             }
 
-            res[i*n + j] = v_cells[seq_to_stream[seq_id]].seq_pos_tok_le(seq_id, p);
+            const auto  & cells = v_cells[seq_to_stream[seq_id]];
+            const int32_t cell  = ubatch.tree ? tree_row_cell(seq_id, ubatch.tree[2*i], p) : -1;
+
+            res[i*n + j] = cell >= 0 ? cells.ext_get(cell).tok : cells.seq_pos_tok_le(seq_id, p);
         }
     }
 }

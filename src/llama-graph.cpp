@@ -585,7 +585,7 @@ void llm_graph_input_rs::set_input(const llama_ubatch * ubatch) {
 
 void llm_graph_input_rs::set_input_tree(const llama_memory_recurrent_context * mctx, const llama_ubatch * ubatch) {
     // not allocated if no recurrent layer is loaded
-    if (!tree_rows->buffer || !tree_slots->buffer || !tree_conv->buffer) {
+    if (!tree_rows->buffer || !tree_slots->buffer) {
         return;
     }
 
@@ -593,7 +593,6 @@ void llm_graph_input_rs::set_input_tree(const llama_memory_recurrent_context * m
 
     int32_t * rows  = (int32_t *) tree_rows->data;
     int32_t * slots = (int32_t *) tree_slots->data;
-    int32_t * conv  = (int32_t *) tree_conv->data;
 
     for (int64_t i = 0; i < n; ++i) {
         const int32_t cell = ubatch->seq_id[i][0];
@@ -622,27 +621,36 @@ void llm_graph_input_rs::set_input_tree(const llama_memory_recurrent_context * m
         slots[  n + i] =  2*cell     *n_pend + row;
         slots[2*n + i] = (2*cell + 1)*n_pend + row;
 
-        // the last n_cols columns of the window followed by these tokens
-        const auto set_columns = [&](int32_t * dst, const std::vector<int32_t> & tokens, int64_t n_cols) {
-            const int64_t n_all = n_conv + tokens.size();
-            for (int64_t c = n_all - n_cols; c < n_all; ++c) {
-                *dst++ = cell*n_hist + (c < n_conv ? c : n_conv + tokens[c - n_conv]);
+        for (int k = 0; k < 2; ++k) {
+            if (!tree_conv[k]->buffer) {
+                continue;
             }
-        };
-        const int32_t slot = cell*n_hist + n_conv + row;
+            const int64_t n_conv = (tree_conv[k]->ne[1] - 2)/3;
+            const int32_t base   = cell*n_hist[k];
+            const int32_t slot   = base + n_conv + row;
 
-        int32_t * from = conv +          i*n_conv;
-        int32_t * to   = conv + n*n_conv + i*n_conv;
-        if (commit.empty()) {
-            // no change: copy the slot of the row to itself, it is written next
-            std::fill(from, from + n_conv, slot);
-            std::fill(to,   to   + n_conv, slot);
-        } else {
-            set_columns(from, commit, n_conv);
-            set_columns(to,   {},     n_conv);
+            // the last n_cols columns of the window followed by these tokens
+            const auto set_columns = [&](int32_t * dst, const std::vector<int32_t> & tokens, int64_t n_cols) {
+                const int64_t n_all = n_conv + tokens.size();
+                for (int64_t c = n_all - n_cols; c < n_all; ++c) {
+                    *dst++ = base + (c < n_conv ? c : n_conv + tokens[c - n_conv]);
+                }
+            };
+
+            int32_t * conv = (int32_t *) tree_conv[k]->data;
+            int32_t * from = conv +          i*n_conv;
+            int32_t * to   = conv + n*n_conv + i*n_conv;
+            if (commit.empty()) {
+                // no change: copy the slot of the row to itself, it is written next
+                std::fill(from, from + n_conv, slot);
+                std::fill(to,   to   + n_conv, slot);
+            } else {
+                set_columns(from, commit, n_conv);
+                set_columns(to,   {},     n_conv);
+            }
+            conv[2*n*n_conv + i] = slot;
+            set_columns(conv + n*(2*n_conv + 1) + i*(n_conv + 1), path, n_conv + 1);
         }
-        conv[2*n*n_conv + i] = slot;
-        set_columns(conv + n*(2*n_conv + 1) + i*(n_conv + 1), path, n_conv + 1);
     }
 }
 
@@ -1817,7 +1825,7 @@ bool llm_graph_result::can_reuse(const llm_graph_params & params) {
 }
 
 void llm_graph_result::sizes_save() {
-    graph_sizes cur = { params, {} };
+    graph_sizes cur = { params, {}, inputs };
     cur.params.ubatch.data.reset(); // only the shape of the ubatch is needed
 
     // the same operations give the same tensor addresses
@@ -1878,6 +1886,7 @@ bool llm_graph_result::sizes_restore(const llm_graph_params & params) {
             *t = saved;
             t->buffer = buffer; // can_reuse() skips the inputs without a buffer
         }
+        inputs = cur.inputs;
         this->params = cur.params;
         if (can_reuse(params)) {
             for (const auto & [t, saved] : cur.tensors) {
@@ -3193,6 +3202,9 @@ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float to
 
     if (n_embd_inp != n_embd) {
         cur = ggml_view_2d(ctx0, cur, n_embd, n_tokens, cur->nb[1], 0);
+        if (hparams.dsv4_hc_mult > 0) {
+            cur = ggml_cont(ctx0, cur); // hyper-connections reshape it
+        }
     }
 
     res->t_inp_embd = cur;
@@ -4619,11 +4631,14 @@ static std::unique_ptr<llm_graph_input_rs> build_rs_inp_impl(
 
     auto inp = std::make_unique<llm_graph_input_rs>(mctx_cur);
 
+    // the conv windows of the model: the delta-net conv, and the PLE n-gram conv (qwen4exp)
+    const int64_t n_conv_r = hparams.ssm_d_conv - 1;
+    const int64_t n_conv_p = hparams.ple_conv_state() > 0 ? (int64_t) (hparams.ple_conv_kernel - 1)*hparams.ple_ngram_size : 0;
+
     if (mctx_cur->get_rs_tree()) {
         inp->s_copy    = nullptr;
         inp->has_rep   = true;
         inp->tree_mode = true;
-        inp->n_conv    = hparams.ssm_d_conv - 1;
         inp->n_pend    = cparams.n_rs_seq + 1;
 
         inp->tree_rows = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, inp->n_pend + 2, 2*ubatch.n_tokens);
@@ -4634,9 +4649,11 @@ static std::unique_ptr<llm_graph_input_rs> build_rs_inp_impl(
         ggml_set_input(inp->tree_slots);
         ggml_set_name(inp->tree_slots, "rs_tree_slots");
 
-        inp->tree_conv = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, ubatch.n_tokens, 3*inp->n_conv + 2);
-        ggml_set_input(inp->tree_conv);
-        ggml_set_name(inp->tree_conv, "rs_tree_conv");
+        for (int k = 0; k < 2; ++k) {
+            inp->tree_conv[k] = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, ubatch.n_tokens, 3*(k == 0 ? n_conv_r : n_conv_p) + 2);
+            ggml_set_input(inp->tree_conv[k]);
+            ggml_format_name(inp->tree_conv[k], "rs_tree_conv_%d", k);
+        }
 
         return inp;
     }
@@ -4659,10 +4676,6 @@ static std::unique_ptr<llm_graph_input_rs> build_rs_inp_impl(
 
     inp->has_rep = mctx_cur->get_rs_replay();
     if (inp->has_rep) {
-        // the widest conv window of the model: the delta-net conv, or the PLE n-gram conv (qwen4exp)
-        const int64_t n_conv_r = hparams.ssm_d_conv - 1;
-        const int64_t n_conv_p = hparams.ple_conv_state() > 0 ? (int64_t) (hparams.ple_conv_kernel - 1)*hparams.ple_ngram_size : 0;
-
         inp->n_conv = std::max(n_conv_r, n_conv_p);
         inp->n_pend = cparams.n_rs_seq + 1;
         inp->n_rep_stride = hparams.ssm_householder_count > 0 ? hparams.ssm_householder_count : 1;

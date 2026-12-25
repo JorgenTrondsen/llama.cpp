@@ -240,7 +240,7 @@ bool llama_memory_recurrent::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos
             auto & cell = cells[tail_id];
 
             // only seq_tree_keep() can roll back a tree pass
-            if (rs_tree && 0 < p0 && p0 <= cell.pos) {
+            if (rs_tree && !is_empty() && 0 < p0 && p0 <= cell.pos) {
                 return false;
             }
             // partial rollback via per-token snapshot index (bounded by the snapshots of the last ubatch)
@@ -302,7 +302,7 @@ bool llama_memory_recurrent::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos
                 cells[i].tree = {};
                 // the graph does not clear the cells of tree rows
                 for (size_t il = 0; rs_tree && il < r_l.size(); ++il) {
-                    for (ggml_tensor * t : { r_l[il], s_l[il] }) {
+                    for (ggml_tensor * t : { r_l[il], s_l[il], p_l[il] }) {
                         if (t && t->buffer) {
                             ggml_backend_tensor_memset(t, 0, i*t->nb[1], t->nb[1]);
                         }
@@ -393,8 +393,9 @@ void llama_memory_recurrent::seq_keep(llama_seq_id seq_id) {
 }
 
 bool llama_memory_recurrent::tree_init() {
-    // not supported: the conv history of the per-layer embeddings, several gdn steps per token
-    rs_tree = rs_replay && hparams.ple_conv_state() == 0 && hparams.ssm_householder_count == 0;
+    // not supported: several gdn steps per token
+    // without layers (e.g. an MTP draft context) there is nothing to roll back
+    rs_tree = (rs_replay && hparams.ssm_householder_count == 0) || is_empty();
     return rs_tree;
 }
 
@@ -609,7 +610,8 @@ bool llama_memory_recurrent::find_slot_tree(const llama_ubatch & ubatch) {
     for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
         const llama_seq_id seq_id = ubatch.seq_id[i][0];
         const int32_t      row    = ubatch.tree ? ubatch.tree[2*i] : -1;
-        if (row < 0 || row > (int32_t) n_rs_seq || ubatch.n_seq_id[i] != 1 || (uint32_t) seq_id >= size) {
+        const bool         ok     = is_empty() || (row >= 0 && row <= (int32_t) n_rs_seq);
+        if (!ok || ubatch.n_seq_id[i] != 1 || (uint32_t) seq_id >= size) {
             LLAMA_LOG_ERROR("%s: rs_tree needs tree rows of one sequence each, at most %u per pass\n", __func__, n_rs_seq + 1);
             return false;
         }
@@ -619,6 +621,10 @@ bool llama_memory_recurrent::find_slot_tree(const llama_ubatch & ubatch) {
             cell.seq_id.insert(seq_id);
             used++;
         }
+        cell.pos = std::max(cell.pos, ubatch.pos[i]);
+        if (row < 0) {
+            continue;
+        }
         auto & tree = cell.tree;
         if (row == 0) {
             tree.parent.fill(-2);
@@ -627,7 +633,6 @@ bool llama_memory_recurrent::find_slot_tree(const llama_ubatch & ubatch) {
             tree.kept.clear();
         }
         tree.parent[row] = ubatch.tree[2*i + 1];
-        cell.pos = std::max(cell.pos, ubatch.pos[i]);
     }
 
     // the graph does not depend on the cells, see llm_graph_input_rs::set_input_tree()

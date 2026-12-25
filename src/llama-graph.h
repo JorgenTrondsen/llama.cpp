@@ -131,7 +131,7 @@ protected:
     int debug = 0;
 };
 
-using llm_graph_input_ptr = std::unique_ptr<llm_graph_input_i>;
+using llm_graph_input_ptr = std::shared_ptr<llm_graph_input_i>;
 
 class llm_graph_input_embd : public llm_graph_input_i {
 public:
@@ -363,11 +363,12 @@ public:
 
     // rs_tree [TAG_RECURRENT_TREE], n is the number of rows in the ubatch
     // a conv history has the window of the cell (n_conv columns), then the pending slots, n_hist is the size of all histories of a cell
-    bool          tree_mode  = false;
-    int64_t       n_hist     = 0;
-    ggml_tensor * tree_rows  = nullptr; // I32 [n_pend + 2, 2*n], see ggml_gated_delta_net_tree: tokens to commit, then tokens to run
-    ggml_tensor * tree_slots = nullptr; // I32 [n, 3], pending slot of each row for k and v, for the gate, for beta
-    ggml_tensor * tree_conv  = nullptr; // I32 [n, 3*n_conv + 2], conv columns: commit from, commit to, slot of the row, window to read
+    // there is one for the delta-net conv [0] and one for the PLE conv [1]
+    bool          tree_mode    = false;
+    int64_t       n_hist[2]    = {};
+    ggml_tensor * tree_rows    = nullptr; // I32 [n_pend + 2, 2*n], see ggml_gated_delta_net_tree: tokens to commit, then tokens to run
+    ggml_tensor * tree_slots   = nullptr; // I32 [n, 3], pending slot of each row for k and v, for the gate, for beta
+    ggml_tensor * tree_conv[2] = {};      // I32 [n, 3*n_conv + 2], conv columns: commit from, commit to, slot of the row, window to read
 
     void set_input_rep(const llama_memory_recurrent_context * mctx, const llama_ubatch * ubatch);
     void set_input_tree(const llama_memory_recurrent_context * mctx, const llama_ubatch * ubatch);
@@ -1131,6 +1132,7 @@ private:
     struct graph_sizes {
         llm_graph_params params;
         std::vector<std::pair<ggml_tensor *, ggml_tensor>> tensors; // address and content before allocation
+        std::vector<llm_graph_input_ptr> inputs;                    // they can keep sizes that no tensor has
     };
     std::vector<graph_sizes> sizes;
 

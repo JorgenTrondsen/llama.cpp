@@ -187,6 +187,12 @@ public:
 
     const llama_kv_cells & get_cells(llama_seq_id seq_id) const;
 
+    // true if a tree row sees a cell of its sequence: one from before the pass, or of an ancestor
+    bool tree_row_sees(llama_seq_id seq_id, int32_t row, uint32_t cell) const;
+
+    // the cell that a tree row sees at a position, -1 if there is none
+    int32_t tree_row_cell(llama_seq_id seq_id, int32_t row, llama_pos pos) const;
+
     // The stream holding seq_id's cells.
     uint32_t get_stream(llama_seq_id seq_id) const;
 

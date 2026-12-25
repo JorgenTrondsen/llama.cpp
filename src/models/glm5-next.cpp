@@ -601,7 +601,9 @@ llama_model_glm5_next::graph_mtp::graph_mtp(const llm_graph_params & params) :
     auto * inp_attn  = inp_hyb->get_attn();
     auto * inp_kpool = build_inp_kpool(mctx_hyb);
 
-    ggml_build_forward_expand(gf, inp_hyb->get_recr()->s_copy);
+    if (inp_hyb->get_recr()->s_copy) {
+        ggml_build_forward_expand(gf, inp_hyb->get_recr()->s_copy);
+    }
 
     ggml_tensor * inp_out_ids = build_inp_out_ids();
 

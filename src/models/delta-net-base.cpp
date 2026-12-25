@@ -144,8 +144,7 @@ ggml_tensor * llm_build_delta_net_base::build_conv_state_replay(
         ggml_tensor *        hist_rows,
         int64_t              blk) {
     if (inp->tree_mode) {
-        GGML_ASSERT(n_conv == inp->n_conv);
-        return build_conv_state_tree(inp, conv_states_all, x, channels, il, blk);
+        return build_conv_state_tree(inp, conv_states_all, x, n_conv, channels, il, blk);
     }
 
     const auto * mctx_cur = inp->mctx;
@@ -307,19 +306,21 @@ ggml_tensor * llm_build_delta_net_base::build_conv_state_tree(
         llm_graph_input_rs * inp,
         ggml_tensor *        conv_states_all,
         ggml_tensor *        x,
+        int64_t              n_conv,
         int64_t              channels,
         int                  il,
         int64_t              blk) {
-    const int64_t n_conv = inp->n_conv;
+    const int     k      = conv_states_all == inp->mctx->get_p_l(il) ? 1 : 0;
     const int64_t n_hist = conv_states_all->ne[0] / channels;
     const size_t  nb_col = ggml_row_size(conv_states_all->type, channels);
     const int64_t col0   = blk*(n_conv + inp->n_pend); // first column of this history
 
-    GGML_ASSERT(inp->n_hist == 0 || inp->n_hist == n_hist);
-    inp->n_hist = n_hist;
+    GGML_ASSERT(inp->tree_conv[k]->ne[1] == 3*n_conv + 2);
+    GGML_ASSERT(inp->n_hist[k] == 0 || inp->n_hist[k] == n_hist);
+    inp->n_hist[k] = n_hist;
 
     const auto cols = [&](int64_t i0, int64_t n) {
-        return ggml_view_1d(ctx0, inp->tree_conv, n*n_tokens, i0*inp->tree_conv->nb[1]);
+        return ggml_view_1d(ctx0, inp->tree_conv[k], n*n_tokens, i0*inp->tree_conv[k]->nb[1]);
     };
     ggml_tensor * hist = ggml_view_2d(ctx0, conv_states_all, channels, n_hist*conv_states_all->ne[1] - col0, nb_col, col0*nb_col);
 
